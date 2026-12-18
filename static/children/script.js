@@ -385,6 +385,7 @@ function playStory(story) {
     // cancels a generated story's stream and resets the pause overlay.
     if (currentState === STATES.PLAYING || currentState === STATES.THANKYOU) {
         audioElement.pause();
+        cancelPendingPlayback(); // Cancel any pending playback from previous story
         lastGenerationParams = [];
         transitionTo(STATES.IDLE);
     }
@@ -499,11 +500,47 @@ function showPlaybackScreen(story) {
     }
 }
 
+// Audio element with Bluetooth wakeup compensation
+let audioPreloadTimeout = null;
+let audioCanplayListener = null;
+let wakeupAudioElement = null;
+let currentPlaybackToken = 0; // Token to track the current playback request
+const BLUETOOTH_WAKEUP_DELAY_MS = 4000; // 4 seconds for BT speaker wakeup
+const WAKEUP_TONE_URL = '/children/assets/chime.mp3'; // Short tone to wake up BT speaker
+
+function cancelPendingPlayback() {
+    // Cancel any pending timeout
+    if (audioPreloadTimeout) {
+        clearTimeout(audioPreloadTimeout);
+        audioPreloadTimeout = null;
+    }
+    
+    // Remove any pending canplaythrough listener
+    if (audioCanplayListener) {
+        audioElement.removeEventListener('canplaythrough', audioCanplayListener);
+        audioCanplayListener = null;
+    }
+    
+    // Stop any wakeup tone
+    if (wakeupAudioElement) {
+        wakeupAudioElement.pause();
+        wakeupAudioElement.src = '';
+        wakeupAudioElement = null;
+    }
+}
+
 function playAudio(story) {
+    // Increment token to cancel any previous playback request
+    currentPlaybackToken++;
+    const myToken = currentPlaybackToken;
+    
     const audioPath = `/static/stories/${story.id}/${story.audio_file}`;
     console.log('Playing audio:', audioPath);
     console.log('Audio element:', audioElement);
     console.log('Audio src before:', audioElement.src);
+
+    // Cancel any pending playback from previous request
+    cancelPendingPlayback();
 
     // Reset audio element
     audioElement.currentTime = 0;
@@ -512,29 +549,102 @@ function playAudio(story) {
     console.log('Audio src after:', audioElement.src);
     console.log('Audio readyState:', audioElement.readyState);
 
-    // Try to play with better error handling
-    const playPromise = audioElement.play();
+    // Start Bluetooth wakeup tone immediately to wake up the speaker
+    // This sends actual audio samples to the speaker, triggering its wake-up
+    wakeupAudioElement = new Audio(WAKEUP_TONE_URL);
+    wakeupAudioElement.volume = 0.0; // Silent, but sends audio stream to wake BT
+    wakeupAudioElement.loop = true; // Loop during the wait period
+    
+    const startWakeupTone = () => {
+        const playPromise = wakeupAudioElement.play();
+        if (playPromise !== undefined) {
+            playPromise.catch(err => {
+                console.warn('Wakeup tone play failed (may be autoplay blocked):', err);
+                // Continue anyway - the audio element will still be created
+            });
+        }
+    };
 
-    if (playPromise !== undefined) {
-        playPromise.then(() => {
-            console.log('Audio playback started successfully');
-        }).catch(err => {
-            console.error('Playback failed:', err);
-            console.error('Error name:', err.name);
-            console.error('Error message:', err.message);
+    // Preload audio and wait for Bluetooth speaker to wake up
+    // The Bluetooth speaker needs 3-4 seconds to "wake up" before it can
+    // play audio properly. We start a wakeup tone immediately and wait
+    // for both audio readiness and Bluetooth wakeup.
+    
+    const startPlayback = () => {
+        // Check if this playback request is still valid
+        if (myToken !== currentPlaybackToken) {
+            console.log('Playback request cancelled (token mismatch)');
+            return;
+        }
+        
+        // Stop the wakeup tone before starting actual playback
+        if (wakeupAudioElement) {
+            wakeupAudioElement.pause();
+            wakeupAudioElement.src = '';
+            wakeupAudioElement = null;
+        }
+        
+        // Check if paused before starting
+        if (isPaused) {
+            console.log('Playback cancelled: paused state');
+            return;
+        }
+        
+        // Try to play with better error handling
+        const playPromise = audioElement.play();
 
-            // If it's a permission error, the user needs to interact first
-            if (err.name === 'NotAllowedError') {
-                console.error('Autoplay prevented - user interaction required');
-            }
+        if (playPromise !== undefined) {
+            playPromise.then(() => {
+                // Check token again after play() succeeds
+                if (myToken !== currentPlaybackToken) {
+                    console.log('Playback completed but request was cancelled');
+                    audioElement.pause();
+                    return;
+                }
+                console.log('Audio playback started successfully');
+            }).catch(err => {
+                console.error('Playback failed:', err);
+                console.error('Error name:', err.name);
+                console.error('Error message:', err.message);
 
-            transitionTo(STATES.IDLE);
-        });
+                // If it's a permission error, the user needs to interact first
+                if (err.name === 'NotAllowedError') {
+                    console.error('Autoplay prevented - user interaction required');
+                }
+
+                transitionTo(STATES.IDLE);
+            });
+        }
+    };
+
+    // Start wakeup tone immediately (sends audio samples to wake BT speaker)
+    startWakeupTone();
+
+    // Check if audio is already loaded enough to play
+    if (audioElement.readyState >= 3) {
+        // Audio is ready, but we still need to wait for Bluetooth wakeup
+        console.log('Audio ready, waiting for Bluetooth speaker wakeup...');
+        audioPreloadTimeout = setTimeout(startPlayback, BLUETOOTH_WAKEUP_DELAY_MS);
+    } else {
+        // Wait for audio to be ready, then add Bluetooth wakeup delay
+        audioCanplayListener = () => {
+            console.log('Audio canplaythrough, waiting for Bluetooth wakeup...');
+            audioPreloadTimeout = setTimeout(startPlayback, BLUETOOTH_WAKEUP_DELAY_MS);
+            audioElement.removeEventListener('canplaythrough', audioCanplayListener);
+            audioCanplayListener = null;
+        };
+        audioElement.addEventListener('canplaythrough', audioCanplayListener, { once: true });
     }
 }
 
 // Audio ended event handler
 function handleAudioEnded() {
+    // Clear any pending Bluetooth wakeup timeout
+    if (audioPreloadTimeout) {
+        clearTimeout(audioPreloadTimeout);
+        audioPreloadTimeout = null;
+    }
+    
     // During generation playback, the audio queue controls THANKYOU transitions
     if (generationAudioQueue.isActive()) return;
 
@@ -612,6 +722,9 @@ function togglePause() {
 function pausePlayback() {
     // Pause audio immediately (no fade per user decision)
     audioElement.pause();
+    
+    // Cancel any pending playback (Bluetooth wakeup timeout, etc.)
+    cancelPendingPlayback();
 
     // Show pause icon
     const pauseOverlay = document.querySelector('.pause-overlay');
