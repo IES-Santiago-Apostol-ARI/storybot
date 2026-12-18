@@ -499,6 +499,10 @@ function showPlaybackScreen(story) {
     }
 }
 
+// Audio element with Bluetooth wakeup compensation
+let audioPreloadTimeout = null;
+const BLUETOOTH_WAKEUP_DELAY_MS = 4000; // 4 seconds for BT speaker wakeup
+
 function playAudio(story) {
     const audioPath = `/static/stories/${story.id}/${story.audio_file}`;
     console.log('Playing audio:', audioPath);
@@ -512,29 +516,55 @@ function playAudio(story) {
     console.log('Audio src after:', audioElement.src);
     console.log('Audio readyState:', audioElement.readyState);
 
-    // Try to play with better error handling
-    const playPromise = audioElement.play();
+    // Preload audio and wait for Bluetooth speaker to wake up
+    // The Bluetooth speaker needs 3-4 seconds to "wake up" before it can
+    // play audio properly. We preload the audio and add a delay before
+    // starting playback to ensure the speaker is ready.
+    
+    const startPlayback = () => {
+        // Try to play with better error handling
+        const playPromise = audioElement.play();
 
-    if (playPromise !== undefined) {
-        playPromise.then(() => {
-            console.log('Audio playback started successfully');
-        }).catch(err => {
-            console.error('Playback failed:', err);
-            console.error('Error name:', err.name);
-            console.error('Error message:', err.message);
+        if (playPromise !== undefined) {
+            playPromise.then(() => {
+                console.log('Audio playback started successfully');
+            }).catch(err => {
+                console.error('Playback failed:', err);
+                console.error('Error name:', err.name);
+                console.error('Error message:', err.message);
 
-            // If it's a permission error, the user needs to interact first
-            if (err.name === 'NotAllowedError') {
-                console.error('Autoplay prevented - user interaction required');
-            }
+                // If it's a permission error, the user needs to interact first
+                if (err.name === 'NotAllowedError') {
+                    console.error('Autoplay prevented - user interaction required');
+                }
 
-            transitionTo(STATES.IDLE);
-        });
+                transitionTo(STATES.IDLE);
+            });
+        }
+    };
+
+    // Check if audio is already loaded enough to play
+    if (audioElement.readyState >= 3) {
+        // Audio is ready, but we still need to wait for Bluetooth wakeup
+        console.log('Audio ready, waiting for Bluetooth speaker wakeup...');
+        audioPreloadTimeout = setTimeout(startPlayback, BLUETOOTH_WAKEUP_DELAY_MS);
+    } else {
+        // Wait for audio to be ready, then add Bluetooth wakeup delay
+        audioElement.addEventListener('canplaythrough', () => {
+            console.log('Audio canplaythrough, waiting for Bluetooth wakeup...');
+            audioPreloadTimeout = setTimeout(startPlayback, BLUETOOTH_WAKEUP_DELAY_MS);
+        }, { once: true });
     }
 }
 
 // Audio ended event handler
 function handleAudioEnded() {
+    // Clear any pending Bluetooth wakeup timeout
+    if (audioPreloadTimeout) {
+        clearTimeout(audioPreloadTimeout);
+        audioPreloadTimeout = null;
+    }
+    
     // During generation playback, the audio queue controls THANKYOU transitions
     if (generationAudioQueue.isActive()) return;
 
