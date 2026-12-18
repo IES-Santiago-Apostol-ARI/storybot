@@ -1,6 +1,7 @@
 """Audio player service for WAV and MP3 playback."""
 
 import asyncio
+import tempfile
 from pathlib import Path
 
 from app.services.base import HardwareService
@@ -57,11 +58,15 @@ class RealAudioPlayer(AudioPlayer):
 
         return shutil.which("paplay") is not None
 
-    async def play(self, file_path: Path) -> None:
+    async def play(self, file_path: Path, skip_initial_silence: float = 0.0) -> None:
         """Play audio file (WAV or MP3).
 
         Args:
             file_path: Path to audio file.
+            skip_initial_silence: Seconds of silence to skip at the beginning
+                (for Bluetooth wakeup compensation). If > 0, a pre-roll of
+                silence is prepended to the audio so the Bluetooth speaker
+                has time to wake up before the actual content starts.
         """
         if not self._available:
             raise RuntimeError("Audio system not available")
@@ -76,6 +81,11 @@ class RealAudioPlayer(AudioPlayer):
         # Convert MP3 to WAV if needed
         if file_path.suffix.lower() == ".mp3":
             file_path = await self._convert_mp3_to_wav(file_path)
+
+        # If skip_initial_silence > 0, prepend silence to compensate for
+        # Bluetooth speaker wakeup delay
+        if skip_initial_silence > 0:
+            file_path = await self._prepend_silence(file_path, skip_initial_silence)
 
         try:
             self._playback_obj = await asyncio.create_subprocess_exec(
@@ -116,6 +126,50 @@ class RealAudioPlayer(AudioPlayer):
             raise RuntimeError("pydub not installed - required for MP3 playback") from e
         except Exception as e:
             raise RuntimeError(f"Failed to convert MP3: {e}") from e
+
+    async def _prepend_silence(self, wav_path: Path, silence_seconds: float) -> Path:
+        """Create a temporary WAV file with silence prepended.
+
+        This compensates for Bluetooth speaker wakeup delay: the speaker
+        needs 3-4 seconds to "wake up" before it can play audio properly.
+
+        Args:
+            wav_path: Path to the original WAV file.
+            silence_seconds: Duration of silence to prepend.
+
+        Returns:
+            Path to the new temporary WAV file with prepended silence.
+        """
+        try:
+            import wave
+            import struct
+
+            # Read original WAV file
+            with wave.open(str(wav_path), "rb") as wf:
+                params = wf.getparams()
+                frames = wf.readframes(params.nframes)
+
+            # Create silence: 16-bit PCM, same sample rate as original
+            silence_frames = int(params.framerate * silence_seconds)
+            silence_data = b"\x00" * (silence_frames * params.nchannels * params.sampwidth)
+
+            # Write to temporary file with silence prepended
+            tmp_fd, tmp_path = tempfile.mkstemp(suffix=".wav")
+            import os
+            os.close(tmp_fd)
+
+            with wave.open(tmp_path, "wb") as wf:
+                wf.setnchannels(params.nchannels)
+                wf.setsampwidth(params.sampwidth)
+                wf.setframerate(params.framerate)
+                wf.writeframes(silence_data + frames)
+
+            return Path(tmp_path)
+
+        except Exception as e:
+            # If prepending fails, fall back to original file
+            print(f"Failed to prepend silence: {e}")
+            return wav_path
 
     async def _wait_for_completion(self) -> None:
         """Wait for playback to complete."""
