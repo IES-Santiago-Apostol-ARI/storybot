@@ -392,6 +392,11 @@ async def lifespan(app: FastAPI):
         await asyncio.gather(bt_monitor_task, return_exceptions=True)
     app.state.bt_monitor = None
 
+    # A cover swap cut short here would leave llama-server stopped.
+    swap_orchestrator = getattr(app.state, "swap_orchestrator", None)
+    if swap_orchestrator is not None:
+        await swap_orchestrator.shutdown()
+
     await hardware.shutdown()
 
 

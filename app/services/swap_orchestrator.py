@@ -27,11 +27,44 @@ SYSTEMCTL_TIMEOUT_S = 30
 # per-model offload + 25W Super clocks): 23 s — 60 s is ~2.6x that
 # (IMPROVEMENTS.md 3.6).
 WORKER_TIMEOUT_S = 60
+# Upper bound on the wait() after a kill(). A killed process that never exits
+# (or a `sudo` child we lack permission to kill) would otherwise hang the
+# recovery forever while holding SwapOrchestrator._lock.
+REAP_TIMEOUT_S = 10
 LLAMA_HEALTH_URL = "http://127.0.0.1:8080/v1/models"
 
 
 class LlamaRelaunchError(Exception):
     """Raised when llama-server cannot be relaunched after cover generation."""
+
+
+async def _kill_and_reap(proc: asyncio.subprocess.Process) -> None:
+    """Kill *proc* and wait for it to exit, bounded by REAP_TIMEOUT_S.
+
+    kill() may raise OSError subclasses that must never escape: on the
+    Jetson the app is not root but `sudo` is, so killing a `sudo systemctl`
+    child raises PermissionError; ProcessLookupError means it already exited.
+    After the kill attempt we ALWAYS wait, bounded: with PermissionError the
+    process (systemctl) finishes on its own. If the wait times out we log a
+    process_reap_timeout event and move on — a hung reap must never block
+    the llama-server restart. Cancellation propagates.
+    """
+    try:
+        proc.kill()
+    except OSError:
+        pass
+    try:
+        await asyncio.wait_for(proc.wait(), REAP_TIMEOUT_S)
+    except asyncio.TimeoutError:
+        print(
+            json.dumps(
+                {
+                    "event": "process_reap_timeout",
+                    "pid": getattr(proc, "pid", None),
+                }
+            ),
+            file=sys.stderr,
+        )
 
 
 async def _llama_is_healthy() -> bool:
@@ -78,11 +111,7 @@ async def _start_llama_server() -> None:
     try:
         await asyncio.wait_for(proc.wait(), SYSTEMCTL_TIMEOUT_S)
     except asyncio.TimeoutError:
-        try:
-            proc.kill()
-            await proc.wait()
-        except ProcessLookupError:
-            pass
+        await _kill_and_reap(proc)
 
 
 class SwapOrchestrator:
@@ -90,6 +119,10 @@ class SwapOrchestrator:
 
     def __init__(self) -> None:
         self._lock = asyncio.Lock()
+        # Strong references to in-flight cover tasks. Without them the event
+        # loop could garbage-collect a task nobody awaits (the caller may have
+        # disconnected), silently dropping the swap mid-cycle.
+        self._cover_tasks: set[asyncio.Task] = set()
 
     async def ensure_llama_running(self) -> bool:
         """Bring llama-server back up if a prior swap (or crash) left it dead.
@@ -134,24 +167,79 @@ class SwapOrchestrator:
             )
             return (None, None, None)
 
-        async with self._lock:
-            try:
-                return await self._run_swap(story_id, positive, negative, seed)
-            except LlamaRelaunchError:
-                raise
-            except Exception as e:
+        # Take the lock BEFORE creating the task so two simultaneous callers
+        # cannot both enqueue a swap: the loser sees the lock held above and
+        # drops on busy.
+        await self._lock.acquire()
+        try:
+            task = asyncio.create_task(
+                self._cover_task(story_id, positive, negative, seed)
+            )
+        except BaseException:
+            # No task means no done-callback to release the lock for us.
+            self._lock.release()
+            raise
+        self._cover_tasks.add(task)
+
+        def _on_done(t: asyncio.Task) -> None:
+            # The ONLY place the lock is released, so it is also released when
+            # the task is cancelled before its first step.
+            self._cover_tasks.discard(t)
+            self._lock.release()
+            if t.cancelled():
+                return
+            # Retrieve the exception so asyncio does not log "Task exception
+            # was never retrieved" once the caller has disconnected.
+            exc = t.exception()
+            if exc is not None:
                 print(
                     json.dumps(
                         {
-                            "event": "cover_failed",
+                            "event": "cover_task_exception",
                             "story_id": story_id,
-                            "reason": type(e).__name__,
-                            "detail": str(e),
+                            "reason": type(exc).__name__,
+                            "detail": str(exc),
                         }
                     ),
                     file=sys.stderr,
                 )
-                return (None, None, None)
+
+        task.add_done_callback(_on_done)
+        # shield: cancelling the caller (e.g. the kiosk closing the SSE stream)
+        # must NOT cancel the swap — it runs to completion and restarts llama.
+        return await asyncio.shield(task)
+
+    async def shutdown(self) -> None:
+        """Cancel an unfinished swap and wait for its recovery.
+
+        uvicorn exits without cancelling pending tasks, so the lifespan calls this.
+        """
+        tasks = list(self._cover_tasks)
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def _cover_task(
+        self, story_id: str, positive: str, negative: str, seed: int
+    ) -> tuple[Path | None, Path | None, float | None]:
+        """Swap work run as its own task; keeps the public return contract."""
+        try:
+            return await self._run_swap(story_id, positive, negative, seed)
+        except LlamaRelaunchError:
+            raise
+        except Exception as e:
+            print(
+                json.dumps(
+                    {
+                        "event": "cover_failed",
+                        "story_id": story_id,
+                        "reason": type(e).__name__,
+                        "detail": str(e),
+                    }
+                ),
+                file=sys.stderr,
+            )
+            return (None, None, None)
 
     async def _run_swap(
         self, story_id: str, positive: str, negative: str, seed: int
@@ -165,73 +253,74 @@ class SwapOrchestrator:
             stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.PIPE,
         )
-        stop_timed_out = False
+        # The whole span from launching `systemctl stop` to the end of the
+        # image process lives inside ONE try/finally so that cancellation or a
+        # worker timeout can never leave llama-server stopped. `worker` stays
+        # None until the SD process is actually spawned; `relaunch` is cleared
+        # only when llama never stopped (nothing to restart).
+        worker = None
+        relaunch = True
         try:
-            _, stop_stderr = await asyncio.wait_for(
-                stop_proc.communicate(), SYSTEMCTL_TIMEOUT_S
-            )
-        except asyncio.TimeoutError:
-            stop_timed_out = True
-            # Kill the hung systemctl so it cannot wedge self._lock forever;
-            # the health probe below decides whether the stop happened anyway.
+            stop_timed_out = False
             try:
-                stop_proc.kill()
-                await stop_proc.wait()
-            except ProcessLookupError:
-                pass
-            stop_stderr = b""
-
-        if stop_timed_out or stop_proc.returncode != 0:
-            # The stop failed (hung or non-zero exit) — log it (stderr used to
-            # go to DEVNULL, making this invisible) and probe whether
-            # llama-server is actually down.
-            still_healthy = await _llama_is_healthy()
-            if stop_timed_out:
-                reason = (
-                    "stop_timeout_still_healthy"
-                    if still_healthy
-                    else "stop_timeout_unhealthy"
+                _, stop_stderr = await asyncio.wait_for(
+                    stop_proc.communicate(), SYSTEMCTL_TIMEOUT_S
                 )
-                detail = f"systemctl stop exceeded {SYSTEMCTL_TIMEOUT_S}s"
-            else:
-                reason = "nonzero_exit"
-                detail = stop_stderr.decode(errors="replace").strip()
-            print(
-                json.dumps(
-                    {
-                        "event": "llama_stop_failed",
-                        "reason": reason,
-                        "detail": detail,
-                    }
-                ),
-                file=sys.stderr,
+            except asyncio.TimeoutError:
+                stop_timed_out = True
+                # Kill the hung systemctl so it cannot wedge self._lock forever;
+                # the health probe below decides whether the stop happened anyway.
+                await _kill_and_reap(stop_proc)
+                stop_stderr = b""
+
+            if stop_timed_out or stop_proc.returncode != 0:
+                # The stop failed (hung or non-zero exit) — log it (stderr used
+                # to go to DEVNULL, making this invisible) and probe whether
+                # llama-server is actually down.
+                still_healthy = await _llama_is_healthy()
+                if stop_timed_out:
+                    reason = (
+                        "stop_timeout_still_healthy"
+                        if still_healthy
+                        else "stop_timeout_unhealthy"
+                    )
+                    detail = f"systemctl stop exceeded {SYSTEMCTL_TIMEOUT_S}s"
+                else:
+                    reason = "nonzero_exit"
+                    detail = stop_stderr.decode(errors="replace").strip()
+                print(
+                    json.dumps(
+                        {
+                            "event": "llama_stop_failed",
+                            "reason": reason,
+                            "detail": detail,
+                        }
+                    ),
+                    file=sys.stderr,
+                )
+                if still_healthy:
+                    # llama-server never stopped: aborting before the SD worker
+                    # spawns so it cannot race a live llama-server for VRAM. No
+                    # relaunch needed — it was never stopped.
+                    relaunch = False
+                    return (None, None, None)
+
+            # 2. Brief settle delay — swap-in pressure makes MemAvailable
+            # unreliable as a gate, so we trust sequential CPU offload.
+            await asyncio.sleep(MEM_SETTLE_S)
+
+            # 3. Spawn SD worker, bounded by an internal timeout.
+            payload = json.dumps(
+                {
+                    "positive_prompt": positive,
+                    "negative_prompt": negative,
+                    "seed": seed,
+                    "out_dir": str(Path("content/generated") / story_id),
+                }
             )
-            if still_healthy:
-                # llama-server never stopped: aborting before the SD worker
-                # spawns so it cannot race a live llama-server for VRAM. No
-                # relaunch needed — it was never stopped (exits before the
-                # try/finally that restarts llama).
-                return (None, None, None)
-
-        # 2. Brief settle delay — swap-in pressure makes MemAvailable unreliable
-        # as a gate, so we trust sequential CPU offload in the worker.
-        await asyncio.sleep(MEM_SETTLE_S)
-
-        # 3. Spawn SD worker, bounded by an internal timeout. The restart in
-        # the finally ALWAYS runs — on success, worker timeout, or cancellation
-        # — so llama-server is never left dead (the wedge-forever bug).
-        payload = json.dumps(
-            {
-                "positive_prompt": positive,
-                "negative_prompt": negative,
-                "seed": seed,
-                "out_dir": str(Path("content/generated") / story_id),
-            }
-        )
-        worker_timed_out = False
-        stdout_data = b""
-        stderr_data = b""
-        try:
+            worker_timed_out = False
+            stdout_data = b""
+            stderr_data = b""
             worker = await asyncio.create_subprocess_exec(
                 str(SD_VENV_PYTHON),
                 str(SD_WORKER),
@@ -247,14 +336,20 @@ class SwapOrchestrator:
             except asyncio.TimeoutError:
                 worker_timed_out = True
                 # Kill the orphaned worker so it stops holding VRAM.
-                try:
-                    worker.kill()
-                    await worker.wait()
-                except ProcessLookupError:
-                    pass
+                await _kill_and_reap(worker)
         finally:
-            # 4. Always restart llama-server
-            await _start_llama_server()
+            # 4. Recovery, in order: reap a still-running `systemctl stop`,
+            # then a still-running image process, and ONLY THEN restart
+            # llama-server. A failure while reaping must never block the
+            # restart. On cancellation the CancelledError keeps propagating
+            # after this finally — we deliberately do not wait for llama
+            # health here.
+            if stop_proc.returncode is None:
+                await _kill_and_reap(stop_proc)
+            if worker is not None and worker.returncode is None:
+                await _kill_and_reap(worker)
+            if relaunch:
+                await _start_llama_server()
 
         # 5. Verify llama is back
         healthy = await _wait_for_llama_health(LLAMA_TIMEOUT_S)

@@ -94,6 +94,30 @@ class TestLifespanStateAttachment:
                 client.app.state, "printer"
             ), "Plan 16-01 RED: app.state.printer = create_printer_service() must be set by lifespan"
 
+    def test_shutdown_recovers_an_unfinished_cover_swap(
+        self, lifespan_env, monkeypatch
+    ):
+        """A cover in progress is cleaned up before the hardware closes."""
+        from app.main import app
+        from app.services.hardware_manager import HardwareManager
+        from app.services.swap_orchestrator import SwapOrchestrator
+
+        order: list[str] = []
+        real_shutdown = HardwareManager.shutdown
+
+        async def _swap_shutdown(self):
+            order.append("swap")
+
+        async def _hardware_shutdown(self):
+            order.append("hardware")
+            await real_shutdown(self)
+
+        monkeypatch.setattr(SwapOrchestrator, "shutdown", _swap_shutdown, raising=False)
+        monkeypatch.setattr(HardwareManager, "shutdown", _hardware_shutdown)
+        with TestClient(app):
+            assert order == []
+        assert order == ["swap", "hardware"]
+
     def test_lifespan_survives_printer_init_failure(self, lifespan_env, monkeypatch):
         """IMPROVE.md Task 1: lifespan survives create_printer_service failure."""
         from app.main import app
