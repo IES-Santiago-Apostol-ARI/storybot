@@ -605,7 +605,14 @@ function togglePause() {
 
     // Taps before the first audio or between generated sentences have
     // nothing to pause: no sound, no lights, no isPaused.
-    if (!isPaused && (audioElement.paused || audioElement.ended)) return;
+    if (!isPaused && (audioElement.paused || audioElement.ended)) {
+        // Unless something outside the kiosk (the speaker's own button)
+        // paused audio that should be sounding: then the tap brings it back.
+        const expected = currentStory
+            && (!currentStory.generated || generationAudioQueue.isPlaying());
+        if (expected && !audioElement.ended) audioElement.play().catch(() => {});
+        return;
+    }
 
     playUISound('tap'); // Sound feedback for both pause and resume
 
@@ -1092,7 +1099,9 @@ const generationAudioQueue = (() => {
         }
     }
 
-    return { reset, begin, enqueue, markStreamComplete, onComplete, isActive };
+    const isPlaying = () => currentlyPlaying;
+
+    return { reset, begin, enqueue, markStreamComplete, onComplete, isActive, isPlaying };
 })();
 
 // --- SSE generation consumer ---

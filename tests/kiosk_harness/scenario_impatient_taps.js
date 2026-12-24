@@ -300,6 +300,28 @@ async function startGeneration() {
   await sleep(50);
   out.l_resumed = snap();
 
+  // m. Something outside the kiosk pauses the audio (the speaker's own
+  // button): a tap brings it back, on recorded and on generated stories.
+  audio.paused = true;
+  touch();
+  out.m_recorded = snap();
+  sandbox.transitionTo('idle');
+  await sleep(200);
+  await startGeneration();
+  genPush({ audio_ready: { index: 0, url: '/gen/m0.mp3' } });
+  await sleep(100);
+  audio.paused = true;
+  touch();
+  out.m_generated = snap();
+
+  // n. A sentence abandoned halfway must not come back when the child taps
+  // while the next story is being composed.
+  sandbox.transitionTo('idle');
+  await sleep(200);
+  await startGeneration();
+  touch();
+  out.n = snap();
+
   process.stdout.write(JSON.stringify(out) + '\n');
   process.exit(0);
 })();

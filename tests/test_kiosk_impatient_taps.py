@@ -150,3 +150,17 @@ def test_recorded_story_retap_pauses_and_resumes(result):
     assert result["l_paused"]["audioPaused"] is True
     assert result["l_resumed"]["paused"] is False
     assert result["l_resumed"]["audioPaused"] is False
+
+
+@pytest.mark.parametrize("kind", ["m_recorded", "m_generated"])
+def test_tap_resumes_audio_paused_from_outside(result, kind):
+    """(m) The speaker's own button paused the audio: a tap resumes it."""
+    assert result[kind]["state"] == "playing"
+    assert result[kind]["paused"] is False
+    assert result[kind]["audioPaused"] is False, "the kiosk stayed silent"
+
+
+def test_tap_while_composing_does_not_revive_the_old_sentence(result):
+    """(n) An abandoned sentence stays silent while the next story is composed."""
+    assert result["n"]["state"] == "playing"
+    assert result["n"]["audioPaused"] is True
