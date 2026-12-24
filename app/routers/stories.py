@@ -2,6 +2,8 @@
 
 import asyncio
 import json
+import os
+import re
 import shutil
 import sys
 import uuid
@@ -42,6 +44,21 @@ _EXT_BY_TYPE: dict[str, str] = {
 }
 
 _CHUNK_SIZE = 1024 * 1024  # 1 MiB
+
+# Exactly #RRGGBB (upper or lower case hex digits), nothing else.
+_LED_COLOR_RE = re.compile(r"#[0-9a-fA-F]{6}")
+
+
+def _validate_led_color(led_color: str) -> None:
+    """Validate led_color is exactly #RRGGBB; raise 422 otherwise.
+
+    The detail is a plain Spanish string: the admin panel shows it as-is.
+    """
+    if not re.fullmatch(_LED_COLOR_RE, led_color):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="El color LED debe tener el formato #RRGGBB, por ejemplo #FF5733.",
+        )
 
 
 def _save_upload(upload: UploadFile, dest: Path, max_bytes: int) -> None:
@@ -172,6 +189,9 @@ def create_story(
     """
     settings = get_settings()
 
+    # Validate the LED color before creating anything on disk.
+    _validate_led_color(led_color)
+
     # Validate audio content type
     if audio.content_type not in VALID_AUDIO_TYPES:
         raise HTTPException(
@@ -276,6 +296,9 @@ def update_story(
             detail=f"Story '{story_id}' not found",
         )
 
+    # Validate the LED color before touching disk (the 404 above wins).
+    _validate_led_color(led_color)
+
     story_dir = Path("content/stories") / story_id
 
     # Validate every content-type BEFORE writing or deleting anything: a
@@ -296,55 +319,72 @@ def update_story(
             detail=f"Invalid cover type. Must be one of: {VALID_COVER_TYPES}",
         )
 
-    # Write the new files. Still no deletions — a 413 here must leave the
-    # story consistent with what the index already records.
     new_audio_path: Path | None = None
     new_cover_path: Path | None = None
 
-    if audio:
-        audio_ext = _EXT_BY_TYPE[audio.content_type]
-        new_audio_path = story_dir / f"audio{audio_ext}"
-        _save_upload(audio, new_audio_path, settings.max_audio_upload_mb * 1024 * 1024)
-        audio_file = f"audio{audio_ext}"
+    if audio or cover:
+        # The story may have been deleted while the edit was in flight: a
+        # missing folder means 404, not a crash or an orphan directory.
+        if not story_dir.exists():
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Story '{story_id}' not found",
+            )
 
-        # Re-transcribe the replaced audio
-        background_tasks.add_task(
-            _transcribe_story_audio, story_manager, story_id, new_audio_path
-        )
+        # Stage every upload in a uniquely-named temp file inside the story
+        # folder; publish with os.replace only once ALL uploads are valid, so
+        # a rejection can never truncate or replace what already existed.
+        staged: list[tuple[Path, Path]] = []
+        try:
+            if audio:
+                audio_ext = _EXT_BY_TYPE[audio.content_type]
+                tmp_path = story_dir / f".tmp-{uuid.uuid4().hex}{audio_ext}"
+                # Register the temp BEFORE writing so a mid-write failure
+                # (e.g. disk full) still gets cleaned up.
+                staged.append((tmp_path, story_dir / f"audio{audio_ext}"))
+                _save_upload(
+                    audio, tmp_path, settings.max_audio_upload_mb * 1024 * 1024
+                )
+                audio_file = f"audio{audio_ext}"
 
-    if cover:
-        cover_ext = _EXT_BY_TYPE[cover.content_type]
-        new_cover_path = story_dir / f"cover{cover_ext}"
-        _save_upload(cover, new_cover_path, settings.max_cover_upload_mb * 1024 * 1024)
-        cover_image = f"cover{cover_ext}"
+            if cover:
+                cover_ext = _EXT_BY_TYPE[cover.content_type]
+                tmp_path = story_dir / f".tmp-{uuid.uuid4().hex}{cover_ext}"
+                staged.append((tmp_path, story_dir / f"cover{cover_ext}"))
+                _save_upload(
+                    cover, tmp_path, settings.max_cover_upload_mb * 1024 * 1024
+                )
+                cover_image = f"cover{cover_ext}"
 
-    # Every upload succeeded — only now retire the superseded files.
-    files_to_delete: list[Path] = []
+            # All uploads are valid — publish them atomically. Inside the same
+            # try so a failed replace also cleans up the staged temp files.
+            for tmp_path, final_path in staged:
+                os.replace(tmp_path, final_path)
+        except BaseException as exc:
+            # Any failure (413, disk error, ...): remove the temp files and
+            # nothing else — the previous state stays untouched. Published
+            # files keep their final names, so they are never touched here.
+            for tmp_path, _ in staged:
+                tmp_path.unlink(missing_ok=True)
+            # If the story folder vanished mid-edit, report 404, not 500.
+            if isinstance(exc, FileNotFoundError) and not story_dir.exists():
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail=f"Story '{story_id}' not found",
+                ) from exc
+            raise
 
-    if new_audio_path is not None:
-        old_audio_path = story_dir / existing_story.audio_file
-        if old_audio_path.exists() and old_audio_path != new_audio_path:
-            files_to_delete.append(old_audio_path)
+        if audio:
+            new_audio_path = story_dir / audio_file
+        if cover:
+            new_cover_path = story_dir / cover_image
 
-    # A supplied cover wins over remove_cover (mirrors the original if/elif),
-    # so the two can never queue the same path for deletion twice.
-    if new_cover_path is not None:
-        if existing_story.cover_image:
-            old_cover_path = story_dir / existing_story.cover_image
-            if old_cover_path.exists() and old_cover_path != new_cover_path:
-                files_to_delete.append(old_cover_path)
-    elif remove_cover:
-        if existing_story.cover_image:
-            old_cover_path = story_dir / existing_story.cover_image
-            if old_cover_path.exists():
-                files_to_delete.append(old_cover_path)
+    # A supplied cover wins over remove_cover: tell the manager not to clear
+    # the freshly-set cover_image.
+    if new_cover_path is None and remove_cover:
         cover_image = None
 
-    for path in files_to_delete:
-        path.unlink(missing_ok=True)
-
     # Update story in manager
-    # Pass remove_cover flag to manager
     story = story_manager.update_story(
         story_id=story_id,
         title=title,
@@ -352,8 +392,40 @@ def update_story(
         led_color=led_color,
         audio_file=audio_file,
         cover_image=cover_image,
-        remove_cover=remove_cover,
+        remove_cover=remove_cover and new_cover_path is None,
     )
+
+    if story is None:
+        # The story was deleted while the edit was in flight — clean up the
+        # folder so no orphan directory is left behind.
+        shutil.rmtree(story_dir, ignore_errors=True)
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Story '{story_id}' not found",
+        )
+
+    # The index is updated — only now retire the superseded files.
+    if new_audio_path is not None:
+        old_audio_path = story_dir / existing_story.audio_file
+        if old_audio_path.exists() and old_audio_path != new_audio_path:
+            old_audio_path.unlink(missing_ok=True)
+
+    if new_cover_path is not None:
+        if existing_story.cover_image:
+            old_cover_path = story_dir / existing_story.cover_image
+            if old_cover_path.exists() and old_cover_path != new_cover_path:
+                old_cover_path.unlink(missing_ok=True)
+    elif remove_cover:
+        if existing_story.cover_image:
+            old_cover_path = story_dir / existing_story.cover_image
+            if old_cover_path.exists():
+                old_cover_path.unlink(missing_ok=True)
+
+    # Schedule background transcription only after the edit fully succeeded.
+    if new_audio_path is not None:
+        background_tasks.add_task(
+            _transcribe_story_audio, story_manager, story_id, new_audio_path
+        )
 
     return story
 
