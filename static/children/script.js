@@ -519,6 +519,10 @@ function playAudio(story) {
         playPromise.then(() => {
             console.log('Audio playback started successfully');
         }).catch(err => {
+            // An AbortError means a pause or a story change interrupted the
+            // load — not a playback failure. Dropping to IDLE here would cut
+            // off a story that was just started.
+            if (err.name === 'AbortError') return;
             console.error('Playback failed:', err);
             console.error('Error name:', err.name);
             console.error('Error message:', err.message);
@@ -599,6 +603,10 @@ async function signalLEDState(state, opts = {}) {
 function togglePause() {
     if (currentState !== STATES.PLAYING) return;
 
+    // Taps before the first audio or between generated sentences have
+    // nothing to pause: no sound, no lights, no isPaused.
+    if (!isPaused && (audioElement.paused || audioElement.ended)) return;
+
     playUISound('tap'); // Sound feedback for both pause and resume
 
     if (isPaused) {
@@ -629,6 +637,17 @@ function pausePlayback() {
 function resumePlayback() {
     // Check if audio ended while paused
     if (audioElement.ended) {
+        if (generationAudioQueue.isActive()) {
+            // Between generated sentences: the queue starts the next one by
+            // itself. Going to THANKYOU here would cut the story short, and
+            // calling play() again would repeat the finished sentence. Just
+            // clear the visual pause; togglePause flips isPaused.
+            const pauseOverlay = document.querySelector('.pause-overlay');
+            pauseOverlay.classList.remove('visible');
+            document.querySelector('.screen-playing').classList.remove('paused');
+            signalLEDState('resume');
+            return;
+        }
         isPaused = false;
         transitionTo(STATES.THANKYOU);
         return;
@@ -795,6 +814,9 @@ async function handleNfcCardEvent(event) {
 
         // Unknown card — clear collection, return to idle
         if (card_type === 'unknown') {
+            // A story on screen — including the wait while the AI composes
+            // it — must not be cut by a card the kiosk doesn't know.
+            if (currentState === STATES.PLAYING) return;
             clearParameterDisplay();
             if (currentState !== STATES.IDLE) {
                 transitionTo(STATES.IDLE);
@@ -989,6 +1011,15 @@ const generationAudioQueue = (() => {
     let started = false;
 
     function reset() {
+        // If a generated sentence was on air, stop it: every path that
+        // abandons a generation (cancel, server error, network failure)
+        // goes through here. Don't clear src — an empty src fires the
+        // element's error event, which would bounce the kiosk to idle. If
+        // nothing was playing the audio may belong to a recorded story:
+        // leave it alone.
+        if (currentlyPlaying) {
+            audioElement.pause();
+        }
         pendingUrls = [];
         streamComplete = false;
         currentlyPlaying = false;
@@ -1040,6 +1071,9 @@ const generationAudioQueue = (() => {
         audioElement.src = url;
         audioElement.currentTime = 0;
         audioElement.play().catch(err => {
+            // AbortError: a pause or a story change interrupted the load.
+            // Don't treat it as a failed segment and skip ahead.
+            if (err.name === 'AbortError') return;
             console.error('Queue playback failed:', err);
             currentlyPlaying = false;
             _onSegmentEnded();
