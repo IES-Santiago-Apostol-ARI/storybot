@@ -20,6 +20,15 @@ def create_card(
     Parameter cards require category, value, emoji, and label.
     Go cards require only uid.
     """
+    if request.type.value == "story":
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                "Las tarjetas de cuento no se registran aquí: "
+                "asigna la tarjeta a un cuento desde su ficha."
+            ),
+        )
+
     card_data = {"uid": request.uid, "type": request.type.value}
 
     if request.type.value == "parameter":
@@ -57,7 +66,7 @@ def delete_card(
     uid: str,
     story_manager: StoryManager = Depends(get_story_manager),
 ) -> None:
-    """Delete a non-story card by UID."""
+    """Delete a card by UID (story-type cards only when orphaned)."""
     try:
         deleted = story_manager.delete_card(uid)
     except ValueError as e:

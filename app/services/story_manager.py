@@ -18,6 +18,20 @@ _UUID_RE = re.compile(
 )
 
 
+class CardConflictError(ValueError):
+    """Raised when an NFC card is a parameter or go card.
+
+    The message is shown to the teaching staff in Spanish and tells them
+    what to do: delete that card in the panel first.
+    """
+
+
+_CARD_CONFLICT_MESSAGE = (
+    "Esa tarjeta ya está registrada como tarjeta de parámetro o de inicio. "
+    "Bórrala primero en el panel de tarjetas y vuelve a intentarlo."
+)
+
+
 def _is_valid_generated_id(story_id: str) -> bool:
     """Defense-in-depth: reject path-traversal characters in generated ids.
 
@@ -72,6 +86,59 @@ class StoryManager:
         """
         write_json_atomic(self.INDEX_FILE, index, indent=2)
 
+    def _claim_card(self, index: dict, nfc_uid: str, story_id: str) -> None:
+        """Claim an NFC card for a story. Modifies ``index`` in memory.
+
+        The caller must hold the lock; this method does not save.
+
+        Args:
+            index: Story index dict (stories, nfc_to_story, cards)
+            nfc_uid: NFC card UID to claim
+            story_id: Story that will own the card
+
+        Raises:
+            CardConflictError: If the card is a parameter or go card. In
+                that case nothing in ``index`` is modified.
+        """
+        card = index.get("cards", {}).get(nfc_uid)
+        if card is not None and card.get("type") in ("parameter", "go"):
+            raise CardConflictError(_CARD_CONFLICT_MESSAGE)
+
+        # Clear the uid from every other story: old data may repeat it.
+        for sid, story_data in index["stories"].items():
+            if sid != story_id and story_data.get("nfc_uid") == nfc_uid:
+                story_data["nfc_uid"] = None
+
+        index["stories"][story_id]["nfc_uid"] = nfc_uid
+        index["nfc_to_story"][nfc_uid] = story_id
+        index.setdefault("cards", {})[nfc_uid] = {
+            "uid": nfc_uid,
+            "type": "story",
+            "story_id": story_id,
+        }
+
+    def _release_card(self, index: dict, nfc_uid: str, story_id: str) -> None:
+        """Release an NFC card from a story. Modifies ``index`` in memory.
+
+        The caller must hold the lock; this method does not save. The
+        mapping is only removed when it actually points at ``story_id``,
+        so a story can never damage a card that is not its own.
+
+        Args:
+            index: Story index dict (stories, nfc_to_story, cards)
+            nfc_uid: NFC card UID to release
+            story_id: Story that owned the card
+        """
+        if index.get("nfc_to_story", {}).get(nfc_uid) == story_id:
+            del index["nfc_to_story"][nfc_uid]
+        card = index.get("cards", {}).get(nfc_uid)
+        if (
+            card is not None
+            and card.get("type") == "story"
+            and card.get("story_id") == story_id
+        ):
+            del index["cards"][nfc_uid]
+
     def create_story(
         self,
         id: str,
@@ -112,14 +179,10 @@ class StoryManager:
 
             index["stories"][id] = story_data
 
-            # Also map NFC UID if provided
+            # Also map NFC UID if provided. A conflict (parameter/go card)
+            # raises before anything is saved, so no story is created.
             if nfc_uid:
-                index["nfc_to_story"][nfc_uid] = id
-                index.setdefault("cards", {})[nfc_uid] = {
-                    "uid": nfc_uid,
-                    "type": "story",
-                    "story_id": id,
-                }
+                self._claim_card(index, nfc_uid, id)
 
             self._save_index(index)
 
@@ -166,13 +229,10 @@ class StoryManager:
             if story_id not in index["stories"]:
                 return False
 
-            # Remove NFC mapping if exists
+            # Remove NFC mapping if exists, but only if it is really ours.
             story_data = index["stories"][story_id]
             if story_data.get("nfc_uid"):
-                nfc_uid = story_data["nfc_uid"]
-                if nfc_uid in index["nfc_to_story"]:
-                    del index["nfc_to_story"][nfc_uid]
-                index.get("cards", {}).pop(nfc_uid, None)
+                self._release_card(index, story_data["nfc_uid"], story_id)
 
             # Remove story
             del index["stories"][story_id]
@@ -196,21 +256,14 @@ class StoryManager:
             if story_id not in index["stories"]:
                 return None
 
-            # Remove old NFC mapping if exists
+            # Release the old card first. If the new one conflicts, nothing
+            # is saved and the story keeps its previous card.
             old_nfc_uid = index["stories"][story_id].get("nfc_uid")
-            if old_nfc_uid and old_nfc_uid in index["nfc_to_story"]:
-                del index["nfc_to_story"][old_nfc_uid]
             if old_nfc_uid:
-                index.get("cards", {}).pop(old_nfc_uid, None)
+                self._release_card(index, old_nfc_uid, story_id)
 
-            # Update story with new NFC UID
-            index["stories"][story_id]["nfc_uid"] = nfc_uid
-            index["nfc_to_story"][nfc_uid] = story_id
-            index.setdefault("cards", {})[nfc_uid] = {
-                "uid": nfc_uid,
-                "type": "story",
-                "story_id": story_id,
-            }
+            # Claim the new card (raises CardConflictError for parameter/go).
+            self._claim_card(index, nfc_uid, story_id)
 
             self._save_index(index)
             return Story(**index["stories"][story_id])
@@ -346,7 +399,11 @@ class StoryManager:
             return card_data
 
     def delete_card(self, uid: str) -> bool:
-        """Delete a non-story card by UID.
+        """Delete a card by UID.
+
+        Story-type cards can only be deleted when orphaned: no story_id,
+        the story no longer exists, or the story does not claim this uid.
+        Deleting an orphaned card also removes any stale nfc_to_story entry.
 
         Args:
             uid: NFC card UID
@@ -355,7 +412,8 @@ class StoryManager:
             True if deleted, False if not found
 
         Raises:
-            ValueError: If card is a story-type card (use delete_story instead)
+            ValueError: If card is a story-type card owned by a live story
+                (use delete_story instead)
         """
         with self._lock:
             index = self._load_index()
@@ -364,9 +422,15 @@ class StoryManager:
             if card is None:
                 return False
             if card.get("type") == "story":
-                raise ValueError(
-                    "Cannot delete story-type card via delete_card. Use delete_story."
-                )
+                story_id = card.get("story_id")
+                story = index["stories"].get(story_id) if story_id else None
+                if story is not None and story.get("nfc_uid") == uid:
+                    raise ValueError(
+                        "Cannot delete story-type card via delete_card. "
+                        "Use delete_story."
+                    )
+                # Orphaned story card: drop any stale mapping too.
+                index.get("nfc_to_story", {}).pop(uid, None)
 
             del index["cards"][uid]
             self._save_index(index)

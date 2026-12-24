@@ -25,7 +25,7 @@ from app.config import get_settings
 from app.dependencies import get_story_manager
 from app.models.story import NFCAssignRequest, Story, StoryList
 from app.services import transcriber
-from app.services.story_manager import StoryManager
+from app.services.story_manager import CardConflictError, StoryManager
 
 router = APIRouter()
 
@@ -148,9 +148,15 @@ def assign_nfc_to_story(
         Updated Story object
 
     Raises:
-        HTTPException: If story not found
+        HTTPException: If story not found or the card is a parameter/go card
     """
-    story = story_manager.assign_nfc(story_id, request.nfc_uid)
+    try:
+        story = story_manager.assign_nfc(story_id, request.nfc_uid)
+    except CardConflictError as e:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(e),
+        ) from e
     if not story:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
