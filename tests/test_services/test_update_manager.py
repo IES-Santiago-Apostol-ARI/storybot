@@ -154,7 +154,7 @@ class TestApplyUpdate:
     """RealUpdateManager.apply_update() yields SSE progress events."""
 
     @patch("app.services.update_manager.asyncio.create_subprocess_exec")
-    async def test_successful_update_yields_all_stages(self, mock_exec):
+    async def test_successful_update_yields_all_stages(self, mock_exec, tmp_path):
         """Successful update goes through all stages in order."""
         head_proc = _make_subprocess_mock(stdout=b"abc1234\n")
         fetch_proc = _make_subprocess_mock(returncode=0)
@@ -165,12 +165,14 @@ class TestApplyUpdate:
         mock_exec.side_effect = [
             head_proc,  # save HEAD (rev-parse HEAD)
             fetch_proc,  # git fetch origin --quiet
+            _make_subprocess_mock(returncode=0),  # git diff --quiet (config)
             reset_proc,  # git reset --hard origin/main
             uv_proc,  # uv sync
             ruff_proc,  # ruff check app/
             restart_proc,  # fire-and-forget restart
         ]
         mgr = RealUpdateManager()
+        mgr._repo_dir = tmp_path  # keep .update-state out of the real repo
         events = []
         async for event in mgr.apply_update():
             events.append(event)
@@ -185,7 +187,7 @@ class TestApplyUpdate:
         assert events[-1]["stage"] == "restarting"
 
     @patch("app.services.update_manager.asyncio.create_subprocess_exec")
-    async def test_rollback_on_fetch_failure(self, mock_exec):
+    async def test_rollback_on_fetch_failure(self, mock_exec, tmp_path):
         """Fetch failure during apply yields error (no rollback needed)."""
         head_proc = _make_subprocess_mock(stdout=b"abc1234\n")
         fetch_fail_proc = _make_subprocess_mock(returncode=1, stderr=b"fetch failed")
@@ -194,6 +196,7 @@ class TestApplyUpdate:
             fetch_fail_proc,  # git fetch fails
         ]
         mgr = RealUpdateManager()
+        mgr._repo_dir = tmp_path  # keep .update-state out of the real repo
         events = []
         async for event in mgr.apply_update():
             events.append(event)
@@ -202,7 +205,7 @@ class TestApplyUpdate:
         assert error_events[0]["error"] is not None
 
     @patch("app.services.update_manager.asyncio.create_subprocess_exec")
-    async def test_rollback_on_reset_failure(self, mock_exec):
+    async def test_rollback_on_reset_failure(self, mock_exec, tmp_path):
         """git reset failure rolls back to saved HEAD."""
         head_proc = _make_subprocess_mock(stdout=b"abc1234\n")
         reset_fail_proc = _make_subprocess_mock(returncode=1, stderr=b"reset failed")
@@ -211,11 +214,13 @@ class TestApplyUpdate:
         mock_exec.side_effect = [
             head_proc,  # save HEAD (rev-parse HEAD)
             _make_subprocess_mock(returncode=0),  # git fetch ok
+            _make_subprocess_mock(returncode=0),  # git diff --quiet (config)
             reset_fail_proc,  # git reset --hard fails
             rollback_reset_proc,  # rollback: git reset --hard abc1234
             rollback_uv_proc,  # rollback: uv sync
         ]
         mgr = RealUpdateManager()
+        mgr._repo_dir = tmp_path  # keep .update-state out of the real repo
         events = []
         async for event in mgr.apply_update():
             events.append(event)
@@ -223,7 +228,7 @@ class TestApplyUpdate:
         assert len(error_events) == 1
 
     @patch("app.services.update_manager.asyncio.create_subprocess_exec")
-    async def test_rollback_on_sync_failure(self, mock_exec):
+    async def test_rollback_on_sync_failure(self, mock_exec, tmp_path):
         """uv sync failure rolls back."""
         head_proc = _make_subprocess_mock(stdout=b"abc1234\n")
         uv_fail_proc = _make_subprocess_mock(returncode=1)
@@ -232,12 +237,14 @@ class TestApplyUpdate:
         mock_exec.side_effect = [
             head_proc,  # save HEAD (rev-parse HEAD)
             _make_subprocess_mock(returncode=0),  # git fetch ok
+            _make_subprocess_mock(returncode=0),  # git diff --quiet (config)
             _make_subprocess_mock(returncode=0),  # git reset ok
             uv_fail_proc,  # uv sync fails
             rollback_reset_proc,  # rollback: reset
             rollback_uv_proc,  # rollback: uv sync
         ]
         mgr = RealUpdateManager()
+        mgr._repo_dir = tmp_path  # keep .update-state out of the real repo
         events = []
         async for event in mgr.apply_update():
             events.append(event)
@@ -250,6 +257,7 @@ class TestApplyUpdate:
         mock_exec.side_effect = [
             _make_subprocess_mock(stdout=b"abc1234\n"),  # save HEAD
             _make_subprocess_mock(returncode=0),  # git fetch ok
+            _make_subprocess_mock(returncode=0),  # git diff --quiet (config)
             _make_subprocess_mock(returncode=0),  # git reset ok
             _make_subprocess_mock(returncode=0),  # uv sync ok
             _make_subprocess_mock(returncode=1),  # ruff check fails
@@ -263,7 +271,7 @@ class TestApplyUpdate:
         assert stages[-1] == "restarting"
 
     @patch("app.services.update_manager.asyncio.create_subprocess_exec")
-    async def test_concurrent_apply_blocked_by_lock(self, mock_exec):
+    async def test_concurrent_apply_blocked_by_lock(self, mock_exec, tmp_path):
         """Second concurrent apply_update call yields error event immediately."""
 
         async def slow_communicate(*args, **kwargs):
@@ -278,12 +286,14 @@ class TestApplyUpdate:
         mock_exec.side_effect = [
             slow_proc,  # save HEAD (rev-parse HEAD) — slow, holds lock
             _make_subprocess_mock(returncode=0),  # git fetch
+            _make_subprocess_mock(returncode=0),  # git diff --quiet (config)
             _make_subprocess_mock(returncode=0),  # git reset
             _make_subprocess_mock(returncode=0),  # uv sync
             _make_subprocess_mock(returncode=0),  # ruff check
             _make_subprocess_mock(returncode=0),  # restart
         ]
         mgr = RealUpdateManager()
+        mgr._repo_dir = tmp_path  # keep .update-state out of the real repo
 
         # Start first apply in background
         async def collect_events():
@@ -317,18 +327,20 @@ class TestFlagFile:
     """RealUpdateManager writes .update-state before restart."""
 
     @patch("app.services.update_manager.asyncio.create_subprocess_exec")
-    async def test_flag_file_written_before_restart(self, mock_exec):
+    async def test_flag_file_written_before_restart(self, mock_exec, tmp_path):
         """A .update-state flag file is written with prev_hash before restart."""
         head_proc = _make_subprocess_mock(stdout=b"abc1234\n")
         mock_exec.side_effect = [
             head_proc,  # save HEAD (rev-parse HEAD)
             _make_subprocess_mock(returncode=0),  # git fetch
+            _make_subprocess_mock(returncode=0),  # git diff --quiet (config)
             _make_subprocess_mock(returncode=0),  # git reset
             _make_subprocess_mock(returncode=0),  # uv sync
             _make_subprocess_mock(returncode=0),  # ruff check
             _make_subprocess_mock(returncode=0),  # fire-and-forget restart
         ]
         mgr = RealUpdateManager()
+        mgr._repo_dir = tmp_path  # keep .update-state out of the real repo
         events = []
         async for event in mgr.apply_update():
             events.append(event)
@@ -340,8 +352,6 @@ class TestFlagFile:
         data = json.loads(flag_path.read_text())
         assert data["state"] == "pending"
         assert data["prev_hash"] == "abc1234"
-        # Cleanup
-        flag_path.unlink(missing_ok=True)
 
 
 # ---------------------------------------------------------------------------
@@ -504,17 +514,19 @@ class TestRunUvMissingBinary:
         assert rc != 0
 
     @patch("app.services.update_manager.asyncio.create_subprocess_exec")
-    async def test_apply_emits_error_event_when_uv_missing(self, mock_exec):
+    async def test_apply_emits_error_event_when_uv_missing(self, mock_exec, tmp_path):
         """Missing uv at the sync stage yields a clean error event, not a crash."""
         mock_exec.side_effect = [
             _make_subprocess_mock(stdout=b"abc1234\n"),  # rev-parse HEAD
             _make_subprocess_mock(returncode=0),  # git fetch
+            _make_subprocess_mock(returncode=0),  # git diff --quiet (config)
             _make_subprocess_mock(returncode=0),  # git reset
             FileNotFoundError("no such file: uv"),  # uv sync
             _make_subprocess_mock(returncode=0),  # rollback: git reset
             FileNotFoundError("no such file: uv"),  # rollback: uv sync
         ]
         mgr = RealUpdateManager()
+        mgr._repo_dir = tmp_path  # keep .update-state out of the real repo
         events = []
         async for event in mgr.apply_update():
             events.append(event)
@@ -549,6 +561,7 @@ class TestRunRuffMissingBinary:
         mock_exec.side_effect = [
             head_proc,  # rev-parse HEAD
             fetch_proc,  # git fetch
+            _make_subprocess_mock(returncode=0),  # git diff --quiet (config)
             reset_proc,  # git reset --hard origin/main
             uv_proc,  # uv sync
             ruff_missing,  # ruff check -> FileNotFoundError
@@ -675,34 +688,37 @@ class TestApplyRelinksJetsonGpio:
 
     @patch("app.services.update_manager._relink_jetson_gpio")
     @patch("app.services.update_manager.asyncio.create_subprocess_exec")
-    async def test_relink_after_successful_sync(self, mock_exec, mock_relink):
+    async def test_relink_after_successful_sync(self, mock_exec, mock_relink, tmp_path):
         mock_exec.side_effect = [
             _make_subprocess_mock(stdout=b"abc1234\n"),  # rev-parse HEAD
             _make_subprocess_mock(returncode=0),  # git fetch
+            _make_subprocess_mock(returncode=0),  # git diff --quiet (config)
             _make_subprocess_mock(returncode=0),  # git reset
             _make_subprocess_mock(returncode=0),  # uv sync
             _make_subprocess_mock(returncode=0),  # ruff check
             _make_subprocess_mock(returncode=0),  # restart
         ]
         mgr = RealUpdateManager()
+        mgr._repo_dir = tmp_path  # keep .update-state out of the real repo
         events = [event async for event in mgr.apply_update()]
         assert events[-1]["stage"] == "restarting"
         mock_relink.assert_called_with(mgr._repo_dir)
-        (mgr._repo_dir / ".update-state").unlink(missing_ok=True)
 
     @patch("app.services.update_manager._relink_jetson_gpio")
     @patch("app.services.update_manager.asyncio.create_subprocess_exec")
-    async def test_relink_after_rollback_sync(self, mock_exec, mock_relink):
+    async def test_relink_after_rollback_sync(self, mock_exec, mock_relink, tmp_path):
         """The rollback path syncs too, so it must relink as well."""
         mock_exec.side_effect = [
             _make_subprocess_mock(stdout=b"abc1234\n"),  # rev-parse HEAD
             _make_subprocess_mock(returncode=0),  # git fetch
+            _make_subprocess_mock(returncode=0),  # git diff --quiet (config)
             _make_subprocess_mock(returncode=0),  # git reset
             _make_subprocess_mock(returncode=1),  # uv sync fails
             _make_subprocess_mock(returncode=0),  # rollback git reset
             _make_subprocess_mock(returncode=0),  # rollback uv sync
         ]
         mgr = RealUpdateManager()
+        mgr._repo_dir = tmp_path  # keep .update-state out of the real repo
         events = [event async for event in mgr.apply_update()]
         assert events[-1]["stage"] == "error"
         assert mock_relink.call_count == 1  # rollback sync (forward sync failed)
