@@ -3,6 +3,7 @@
 import asyncio
 import json
 import random
+import shutil
 import sys
 import time
 import uuid
@@ -69,6 +70,17 @@ def _save_generated_story(
     write_json_atomic(
         story_dir / "story.json", story_data, indent=2, ensure_ascii=False
     )
+
+
+def _discard_unsaved(story_id: str) -> None:
+    """Remove the generated dir of a story that was never saved.
+
+    Deliberately synchronous: in the cancelled-stream path anyio re-cancels
+    every await, so the cleanup must not suspend.
+    """
+    if (GENERATED_DIR / story_id / "story.json").exists():
+        return
+    shutil.rmtree(GENERATED_DIR / story_id, ignore_errors=True)
 
 
 # Cover jobs outlive their SSE request: a kiosk that aborts the stream (the
@@ -141,11 +153,22 @@ def _cover_task_done(task: asyncio.Task) -> None:
         )
 
 
+async def _cover_job(story_id, params, orchestrator, story_manager, audio, discard):
+    """Run the cover job; when *discard* is set, drop the unsaved story's
+    folder once the job is over — whatever the outcome (success, failure,
+    discard or cancellation)."""
+    try:
+        return await _make_cover(story_id, params, orchestrator, story_manager, audio)
+    finally:
+        if discard:
+            _discard_unsaved(story_id)
+
+
 def _start_cover(
-    story_id, params, orchestrator, story_manager, audio=None
+    story_id, params, orchestrator, story_manager, audio=None, discard=False
 ) -> asyncio.Task:
     task = asyncio.create_task(
-        _make_cover(story_id, params, orchestrator, story_manager, audio)
+        _cover_job(story_id, params, orchestrator, story_manager, audio, discard)
     )
     _cover_tasks.add(task)
     task.add_done_callback(_cover_task_done)
@@ -182,13 +205,6 @@ async def generate_story(request: StoryGenerateRequest, fastapi_request: Request
     # call below is None-guarded so a missing engine degrades to no LED
     # feedback rather than breaking the generation stream.
     animator = getattr(fastapi_request.app.state, "led_animator", None)
-    # Task 3 (PLAN.md): cap generated stories at MAX_GENERATED_STORIES.
-    # Prune BEFORE generating so the new story (saved inside _stream_body)
-    # never pushes the total above the limit.
-    if story_manager is not None:
-        await asyncio.to_thread(
-            story_manager.prune_generated, MAX_GENERATED_STORIES - 1
-        )
 
     story_id = str(uuid.uuid4())
     collected_text: list[str] = []
@@ -320,6 +336,12 @@ async def generate_story(request: StoryGenerateRequest, fastapi_request: Request
             if event.get("error") and animator is not None:
                 animator.set_mode(Mode.ERROR)
 
+            if event.get("error") and event.get("done"):
+                # Terminal failure: the kiosk stops reading on this event.
+                # Do not synthesize the buffered tail, do not save, do not
+                # draw a cover — the finally discards whatever audio landed.
+                return
+
             if event.get("done"):
                 truncated = bool(event.get("truncated"))
                 break
@@ -376,6 +398,22 @@ async def generate_story(request: StoryGenerateRequest, fastapi_request: Request
         )
 
         if collected_text:
+            # Task 3 (PLAN.md): cap generated stories at MAX_GENERATED_STORIES.
+            # Prune just BEFORE saving (not after): with a skewed clock the
+            # new story would look like the oldest and be deleted first.
+            # Synchronous, like the save itself — no await between the prune
+            # and progress["story_saved"] = True, so a disconnect can never
+            # land in between. A prune failure must not block the save.
+            if story_manager is not None:
+                try:
+                    story_manager.prune_generated(MAX_GENERATED_STORIES - 1)
+                except Exception as e:
+                    print(
+                        json.dumps(
+                            {"event": "prune_failed", "reason": type(e).__name__}
+                        ),
+                        file=sys.stderr,
+                    )
             _save_generated_story(
                 story_id,
                 "".join(collected_text),
@@ -447,9 +485,18 @@ async def generate_story(request: StoryGenerateRequest, fastapi_request: Request
             async for chunk in inner:
                 yield chunk
             finished = True
-        except GeneratorExit:
-            # Kiosk tab closed mid-generation: settle the engine back to idle.
-            if animator is not None:
+        except (GeneratorExit, asyncio.CancelledError):
+            # Kiosk aborted mid-generation (interrupt button, tab closed, or
+            # the ASGI server cancelling the task on disconnect — uvicorn
+            # delivers CancelledError, not GeneratorExit): settle the engine
+            # back to idle. Exception: playback may have already started (the
+            # kiosk can begin another story), so the engine is not ours to
+            # reset. A MagicMock animator reports a Mock for _mode — never
+            # equal to Mode.PLAYBACK — so the reset still fires.
+            if (
+                animator is not None
+                and getattr(animator, "_mode", None) != Mode.PLAYBACK
+            ):
                 animator.set_mode(Mode.IDLE)
             raise
         except Exception as e:
@@ -461,11 +508,12 @@ async def generate_story(request: StoryGenerateRequest, fastapi_request: Request
             yield f"data: {json.dumps({'error': type(e).__name__, 'done': True})}\n\n"
         finally:
             await inner.aclose()
-            # Interrupted (kiosk aborted the request) before the cover step:
-            # the cover depends only on the cards, so still draw it in the
-            # background — the image button prints it without the child
-            # having to listen to the whole story.
             if not finished and not progress["cover_started"] and orchestrator:
+                # Interrupted (kiosk aborted the request) before the cover
+                # step: the cover depends only on the cards, so still draw it
+                # in the background — the image button prints it without the
+                # child having to listen to the whole story. An unsaved
+                # story's folder is discarded once the cover work is done.
                 progress["cover_started"] = True
                 _start_cover(
                     story_id,
@@ -473,6 +521,11 @@ async def generate_story(request: StoryGenerateRequest, fastapi_request: Request
                     orchestrator,
                     story_manager if progress["story_saved"] else None,
                     audio,
+                    discard=not progress["story_saved"],
                 )
+            elif not progress["story_saved"] and not progress["cover_started"]:
+                # No cover coming (terminal error, unexpected exception, no
+                # orchestrator): drop the unsaved story's folder right away.
+                _discard_unsaved(story_id)
 
     return StreamingResponse(stream(), media_type="text/event-stream")

@@ -413,3 +413,112 @@ class TestSweepOrphanStoryDirs:
             )
             == 0
         )
+
+
+def _seed_interrupted_dir(
+    parent: Path,
+    story_id: str,
+    age_seconds: float,
+    now: float,
+    with_covers: bool = False,
+) -> Path:
+    """A dir left by an interrupted generation: audio/ but no story.json."""
+    import os
+
+    d = parent / story_id
+    d.mkdir()
+    audio = d / "audio"
+    audio.mkdir()
+    mtime = now - age_seconds
+    f = audio / "000.wav"
+    f.write_bytes(b"RIFF")
+    os.utime(f, (mtime, mtime))
+    os.utime(audio, (mtime, mtime))
+    if with_covers:
+        for name in ("cover-preview.png", "cover-print.png"):
+            cf = d / name
+            cf.write_bytes(b"\x89PNG")
+            os.utime(cf, (mtime, mtime))
+    os.utime(d, (mtime, mtime))
+    return d
+
+
+class TestSweepInterruptedDirs:
+    """Dirs left by a generation that died before saving: an audio/ subdir
+    but no story.json. A library story never has audio/ under
+    content/generated/, so no index lookup is needed."""
+
+    @pytest.fixture
+    def sm_with_trees(self, tmp_path):
+        generated = tmp_path / "generated"
+        generated.mkdir()
+        sm = StoryManager()
+        sm.GENERATED_DIR = generated
+        sm.CONTENT_DIR = tmp_path / "stories"
+        sm.INDEX_FILE = sm.CONTENT_DIR / "stories.json"
+        return sm, generated
+
+    def test_removes_stale_audio_dir_without_index(self, sm_with_trees, capsys):
+        sm, generated = sm_with_trees
+        now = time.time()
+        stale = _seed_interrupted_dir(
+            generated, "dead-gen", age_seconds=8 * 86400, now=now
+        )
+        removed = sweep_generated(
+            story_manager=sm, generated_dir=generated, now_seconds=now
+        )
+        assert removed == 1
+        assert not stale.exists()
+        events = [
+            json.loads(line)
+            for line in capsys.readouterr().err.strip().split("\n")
+            if line.strip()
+        ]
+        rec = next(e for e in events if e["event"] == "sweep_removed")
+        assert rec["id"] == "dead-gen"
+        assert rec["kind"] == "interrupted"
+
+    def test_removes_stale_audio_dir_with_covers(self, sm_with_trees):
+        sm, generated = sm_with_trees
+        now = time.time()
+        stale = _seed_interrupted_dir(
+            generated,
+            "dead-gen",
+            age_seconds=8 * 86400,
+            now=now,
+            with_covers=True,
+        )
+        assert (
+            sweep_generated(story_manager=sm, generated_dir=generated, now_seconds=now)
+            == 1
+        )
+        assert not stale.exists()
+
+    def test_keeps_fresh_audio_dir(self, sm_with_trees):
+        sm, generated = sm_with_trees
+        now = time.time()
+        # A generation in flight has audio/ before story.json lands; the age
+        # guard is what keeps the sweeper off it.
+        fresh = _seed_interrupted_dir(generated, "in-flight", age_seconds=60, now=now)
+        assert (
+            sweep_generated(story_manager=sm, generated_dir=generated, now_seconds=now)
+            == 0
+        )
+        assert fresh.exists()
+
+    def test_keeps_stale_audio_dir_with_unknown_files(self, sm_with_trees):
+        sm, generated = sm_with_trees
+        now = time.time()
+        import os
+
+        d = _seed_interrupted_dir(
+            generated, "weird-gen", age_seconds=8 * 86400, now=now
+        )
+        f = d / "notes.txt"
+        f.write_text("x")
+        os.utime(f, (now - 30 * 86400, now - 30 * 86400))
+        assert (
+            sweep_generated(story_manager=sm, generated_dir=generated, now_seconds=now)
+            == 0
+        )
+        assert d.exists()

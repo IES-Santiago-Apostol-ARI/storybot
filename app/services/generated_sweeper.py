@@ -55,6 +55,21 @@ def _is_cover_only(entry: Path) -> bool:
     return all(c.is_file() and c.name in COVER_FILENAMES for c in children)
 
 
+def _is_interrupted_generation(entry: Path) -> bool:
+    """True if the dir looks like an interrupted generation: an ``audio/``
+    subdir and, besides it, only cover PNGs (no story.json)."""
+    try:
+        children = list(entry.iterdir())
+    except OSError:
+        return False
+    audio = entry / "audio"
+    if not audio.is_dir():
+        return False
+    return all(
+        c.is_file() and c.name in COVER_FILENAMES for c in children if c != audio
+    )
+
+
 def sweep_generated(
     story_manager: StoryManager,
     *,
@@ -86,24 +101,34 @@ def sweep_generated(
             except OSError:
                 continue
         else:
-            # Cover-only dirs: the GPIO image button writes cover PNGs into
-            # content/generated/<story_id>/ for curated stories too, so those
-            # dirs never get a story.json. Reap one only when it is stale AND
-            # no curated story still owns it — a live story's cover is what the
-            # kiosk shows and the print button prints. Anything else we don't
-            # recognise (e.g. .trash, partials) is still skipped outright.
-            if not _is_cover_only(entry):
-                continue
-            if indexed is None:
-                indexed = _indexed_story_ids(story_manager)
-            # An unreadable or empty index makes every cover look unreferenced;
-            # without it we cannot tell a live cover from a dead one, so keep
-            # them all. The story.json branch above is unaffected.
-            if not indexed or entry.name in indexed:
-                continue
-            kind = "cover_only"
-            mtime = _newest_mtime(entry)
-            if mtime is None:
+            # Interrupted generations: TTS audio landed but story.json never
+            # did (the story was never saved). A library story never has
+            # audio/ under content/generated/, so no index lookup is needed.
+            if _is_interrupted_generation(entry):
+                kind = "interrupted"
+                mtime = _newest_mtime(entry)
+                if mtime is None:
+                    continue
+            elif _is_cover_only(entry):
+                # Cover-only dirs: the GPIO image button writes cover PNGs into
+                # content/generated/<story_id>/ for curated stories too, so those
+                # dirs never get a story.json. Reap one only when it is stale AND
+                # no curated story still owns it — a live story's cover is what the
+                # kiosk shows and the print button prints. Anything else we don't
+                # recognise (e.g. .trash) is still skipped outright.
+                if indexed is None:
+                    indexed = _indexed_story_ids(story_manager)
+                # An unreadable or empty index makes every cover look unreferenced;
+                # without it we cannot tell a live cover from a dead one, so keep
+                # them all. The story.json branch above is unaffected.
+                if not indexed or entry.name in indexed:
+                    continue
+                kind = "cover_only"
+                mtime = _newest_mtime(entry)
+                if mtime is None:
+                    continue
+            else:
+                # Unknown dirs (e.g. .trash) are still respected.
                 continue
         age = now - mtime
         if age > max_age_seconds:
