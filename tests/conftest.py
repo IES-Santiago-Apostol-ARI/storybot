@@ -121,6 +121,29 @@ def stub_route() -> _StubRoute:
     return _StubRoute()
 
 
+# --- T10 PELIGRO: hard block on the real pactl subprocess -------------------
+# This machine has Bluetooth and audio in use. No test may ever spawn a real
+# ``pactl``. ``forget`` now calls ``route_to_wired``, so tests that do not
+# substitute the routing would hit real audio hardware. This autouse fixture
+# replaces ``bt_audio._run_pactl`` with a blocked stub for EVERY test, except
+# test_bt_audio (which exercises the real method with the subprocess seam
+# substituted). Tests elsewhere that need the real ``_run_pactl`` (e.g. the
+# T10 timeout test) save a reference at module import time, before fixtures.
+
+
+@pytest.fixture(autouse=True)
+def _block_real_pactl(request, monkeypatch):
+    """Never let a test reach a real pactl subprocess."""
+    if "test_bt_audio" in request.node.nodeid:
+        return
+    from app.services import bt_audio
+
+    async def _blocked_run_pactl(*args, **kwargs):
+        return ("", "blocked in tests", 1)
+
+    monkeypatch.setattr(bt_audio, "_run_pactl", _blocked_run_pactl)
+
+
 # --- IMPROVEMENTS.md §6: filesystem + hardware isolation for every test ---
 # Root cause found on-device 2026-07-12: lifespan tests run with the device's
 # .env (STORYBOT_AI=1), which installs a REAL SwapOrchestrator on the

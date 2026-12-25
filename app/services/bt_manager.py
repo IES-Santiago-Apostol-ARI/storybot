@@ -193,7 +193,7 @@ class BtManager:
     async def pair_printer(self, mac: str) -> dict:
         raise NotImplementedError
 
-    async def connect(self, mac: str) -> dict:
+    async def connect(self, mac: str, user: bool = False) -> dict:
         raise NotImplementedError
 
     async def disconnect(self, mac: str | None = None) -> dict:
@@ -388,6 +388,43 @@ class RealBtManager(BtManager):
             _log_event("bt_printer_pair_failed", reason=type(exc).__name__)
             return {"ok": False, "error": type(exc).__name__}
 
+    def _clear_user_mark(self, mac: str) -> None:
+        """Clear the user-disconnect mark; a write failure is logged only.
+
+        A failing mark write must never block connecting or disconnecting
+        (the audio path matters more than the flag).
+        """
+        try:
+            self._store.set_user_disconnected(mac, False)
+        except Exception as exc:
+            _log_event("bt_user_mark_failed", reason=type(exc).__name__)
+
+    def _read_user_mark(self, mac: str) -> bool:
+        """True when the stored speaker is ``mac`` (case-insensitive) and
+        carries the user-disconnect mark. Never raises."""
+        try:
+            stored = self._store.get_last_speaker()
+        except Exception:
+            return False
+        if not isinstance(stored, dict):
+            return False
+        if not isinstance(stored.get("mac"), str):
+            return False
+        return stored["mac"].upper() == mac.upper() and bool(
+            stored.get("user_disconnected")
+        )
+
+    def _set_user_mark(self, mac: str, value: bool, prev: bool) -> None:
+        """Set/clear the mark; on failure restore ``prev`` and log only."""
+        try:
+            self._store.set_user_disconnected(mac, value)
+        except Exception as exc:
+            _log_event("bt_user_mark_failed", reason=type(exc).__name__)
+            try:
+                self._store.set_user_disconnected(mac, prev)
+            except Exception:
+                pass
+
     async def _connect_device(self, bus, mac: str) -> None:
         """Connect an already-paired device (BT-04)."""
         path = _device_path(mac)
@@ -396,8 +433,16 @@ class RealBtManager(BtManager):
         dev = obj.get_interface("org.bluez.Device1")
         await dev.call_connect()
 
-    async def connect(self, mac: str) -> dict:
-        """BT-04: connect a known speaker + route audio to BT."""
+    async def connect(self, mac: str, user: bool = False) -> dict:
+        """BT-04: connect a known speaker + route audio to BT.
+
+        ``user=True`` means a human pressed «Conectar»: the user-disconnect
+        mark is cleared BEFORE attempting the connect. The monitor and the
+        boot reconnect call without ``user`` — that must NEVER clear the
+        mark, or an involuntary drop would silently re-arm auto-reconnect.
+        """
+        if user:
+            self._clear_user_mark(mac)
         try:
             bus = await MessageBus(bus_type=BusType.SYSTEM).connect()
             try:
@@ -470,22 +515,56 @@ class RealBtManager(BtManager):
         await dev.call_disconnect()
 
     async def disconnect(self, mac: str | None = None) -> dict:
-        """BT-05 / AUDIO-02: disconnect + fall back to the wired sink."""
+        """BT-05 / AUDIO-02: disconnect + fall back to the wired sink.
+
+        Target: ``mac``, or ``_connected_mac``, or the stored speaker. The
+        user-disconnect mark is set BEFORE disconnecting so the monitor does
+        not cross paths with a concurrent reconnect. A D-Bus error whose
+        ``.type`` is ``org.bluez.Error.NotConnected`` or
+        ``org.freedesktop.DBus.Error.UnknownObject`` counts as already
+        disconnected; any other error restores the mark to how it was and
+        returns ``{"ok": False, ...}``.
+        """
+        target = mac or self._connected_mac
+        if target is None:
+            try:
+                stored = self._store.get_last_speaker()
+            except Exception:
+                stored = None
+            if isinstance(stored, dict) and isinstance(stored.get("mac"), str):
+                target = stored["mac"]
+        prev_mark = False
+        if target is not None:
+            prev_mark = self._read_user_mark(target)
+            self._set_user_mark(target, True, prev_mark)
         try:
-            target = mac or self._connected_mac
             if target is not None:
                 bus = await MessageBus(bus_type=BusType.SYSTEM).connect()
                 try:
                     await self._disconnect_device(bus, target)
                 finally:
                     bus.disconnect()
-            await bt_audio.route_to_wired()
-            self._connected_mac = None
-            self._current_sink = "wired"
-            return {"ok": True}
         except Exception as exc:
-            _log_event("bt_disconnect_failed", reason=type(exc).__name__)
-            return {"ok": False, "error": type(exc).__name__}
+            etype = getattr(exc, "type", None)
+            if etype not in (
+                "org.bluez.Error.NotConnected",
+                "org.freedesktop.DBus.Error.UnknownObject",
+            ):
+                # Not "already disconnected": roll the mark back.
+                if target is not None:
+                    self._set_user_mark(target, prev_mark, prev_mark)
+                _log_event("bt_disconnect_failed", reason=type(exc).__name__)
+                return {"ok": False, "error": type(exc).__name__}
+        try:
+            await bt_audio.route_to_wired()
+        except Exception as exc:
+            # The speaker is already disconnected: a failing wired route
+            # must never escape (app/routers/printer.py relies on
+            # never-raises). The monitor retries the cable on its next poll.
+            _log_event("bt_wired_route_failed", reason=type(exc).__name__)
+        self._connected_mac = None
+        self._current_sink = "wired"
+        return {"ok": True}
 
     async def _forget_device(self, bus, mac: str) -> None:
         """RemoveDevice on the adapter (BT-03) — needs the device object path."""
@@ -498,9 +577,11 @@ class RealBtManager(BtManager):
     async def forget(self, mac: str) -> dict:
         """BT-03: remove the device from BlueZ, clear memory + wired fallback.
 
-        Memory is cleared ONLY when the forgotten MAC matches the stored
-        speaker (Open Question 2). Falls back to the wired sink only when the
-        forgotten MAC was the connected one.
+        A ``org.bluez.Error.DoesNotExist`` counts as already forgotten.
+        Memory is cleared and audio falls back to wired ONLY when the
+        forgotten MAC is the stored speaker (case-insensitive) or the
+        connected one — ``app/routers/printer.py`` forgets the PRINTER with
+        another MAC and must not touch speaker memory or audio.
         """
         try:
             bus = await MessageBus(bus_type=BusType.SYSTEM).connect()
@@ -508,17 +589,40 @@ class RealBtManager(BtManager):
                 await self._forget_device(bus, mac)
             finally:
                 bus.disconnect()
-            stored = self._store.get_last_speaker()
-            if stored is not None and stored.get("mac") == mac:
-                self._store.clear()
-            if self._connected_mac == mac:
-                await bt_audio.route_to_wired()
-                self._connected_mac = None
-                self._current_sink = "wired"
-            return {"ok": True}
         except Exception as exc:
-            _log_event("bt_forget_failed", reason=type(exc).__name__)
-            return {"ok": False, "error": type(exc).__name__}
+            if getattr(exc, "type", None) != "org.bluez.Error.DoesNotExist":
+                _log_event("bt_forget_failed", reason=type(exc).__name__)
+                return {"ok": False, "error": type(exc).__name__}
+        # DoesNotExist == already forgotten: continue with the cleanup.
+        stored = self._store.get_last_speaker()
+        stored_match = (
+            isinstance(stored, dict)
+            and isinstance(stored.get("mac"), str)
+            and stored["mac"].upper() == mac.upper()
+        )
+        connected_match = (
+            self._connected_mac is not None
+            and self._connected_mac.upper() == mac.upper()
+        )
+        if stored_match or connected_match:
+            clear_error: str | None = None
+            try:
+                self._store.clear()
+            except Exception as exc:
+                clear_error = type(exc).__name__
+            try:
+                await bt_audio.route_to_wired()
+            except Exception as exc:
+                # Already forgotten: a failing wired route is logged only —
+                # never raises (printer.py relies on it); the monitor
+                # retries the cable on its next poll.
+                _log_event("bt_wired_route_failed", reason=type(exc).__name__)
+            self._connected_mac = None
+            self._current_sink = "wired"
+            if clear_error is not None:
+                _log_event("bt_forget_failed", reason=clear_error)
+                return {"ok": False, "error": clear_error}
+        return {"ok": True}
 
     async def get_status(self) -> dict:
         """HardwareService Protocol status dict (PLAT-03, Pitfall 7).
@@ -621,14 +725,44 @@ class MockBtManager(BtManager):
     async def pair_printer(self, mac: str) -> dict:
         return {"ok": True}
 
-    async def connect(self, mac: str) -> dict:
-        """BT-04: connect an already-paired speaker (Mock sets state)."""
+    async def connect(self, mac: str, user: bool = False) -> dict:
+        """BT-04: connect an already-paired speaker (Mock sets state).
+
+        ``user=True`` clears the user-disconnect mark (Mock equivalent of
+        RealBtManager.connect); the monitor/boot never pass it.
+        """
+        if user:
+            self._set_mock_mark(mac, False)
         self._connected_mac = mac
         self._current_sink = "bt"
         return {"ok": True}
 
+    def _set_mock_mark(self, mac: str, value: bool) -> None:
+        """Set/clear the mark on the in-memory speaker (case-insensitive)."""
+        if self._last is None:
+            return
+        stored_mac = self._last.get("mac")
+        if not isinstance(stored_mac, str) or stored_mac.upper() != mac.upper():
+            return
+        if value:
+            self._last["user_disconnected"] = True
+        else:
+            self._last.pop("user_disconnected", None)
+
     async def disconnect(self, mac: str | None = None) -> dict:
-        """BT-05 / AUDIO-02 / TEST-BT-03: disconnect → wired fallback."""
+        """BT-05 / AUDIO-02 / TEST-BT-03: disconnect → wired fallback.
+
+        Target: ``mac``, ``_connected_mac`` or the stored speaker. The
+        user-disconnect mark is set BEFORE disconnecting (Mock equivalent of
+        RealBtManager.disconnect).
+        """
+        target = mac or self._connected_mac
+        if target is None and self._last is not None:
+            stored_mac = self._last.get("mac")
+            if isinstance(stored_mac, str):
+                target = stored_mac
+        if target is not None:
+            self._set_mock_mark(target, True)
         self._connected_mac = None
         self._current_sink = "wired"
         return {"ok": True}

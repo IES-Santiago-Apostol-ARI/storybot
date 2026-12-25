@@ -90,6 +90,13 @@ async def run_once(
         return 0
 
     for delay in backoff_delays(now=now):
+        # Re-read BEFORE EVERY attempt: the user may have pressed
+        # «Desconectar» during a backoff sleep. A marked (or vanished)
+        # speaker is a user decision — never reconnect over it.
+        current = await manager.get_last_speaker()
+        if not current or current.get("user_disconnected"):
+            log("bt_boot_user_disconnected", mac=target["mac"])
+            return 0
         try:
             res = await manager.connect(target["mac"])
         except Exception as exc:
@@ -98,6 +105,14 @@ async def run_once(
             res = {"ok": False}
 
         if res.get("ok"):
+            # The user may have pressed «Desconectar» while the connect was
+            # in flight: re-read the speaker and honour the mark instead of
+            # leaving audio on BT.
+            fresh = await manager.get_last_speaker()
+            if fresh and fresh.get("user_disconnected"):
+                await manager.disconnect(target["mac"])
+                log("bt_boot_user_disconnected", mac=target["mac"])
+                return 0
             log("bt_boot_connected", mac=target["mac"])
             return 0
 

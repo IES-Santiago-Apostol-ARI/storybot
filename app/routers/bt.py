@@ -52,6 +52,10 @@ async def get_status(request: Request) -> dict:
     Composes the manager's get_status() dict with detect_platform() and an
     adapter-presence check into a BtStatus response. Under TESTING the
     factory returns MockBtManager → is_mock=true.
+
+    T10: with a live monitor, ``connected_mac`` is the monitor's device MAC
+    ONLY while its health_state is "connected" — a remembered-but-off
+    speaker must never be reported as connected.
     """
     manager = create_bt_manager()
     base = await manager.get_status()
@@ -74,15 +78,14 @@ async def get_status(request: Request) -> dict:
     monitor = getattr(request.app.state, "bt_monitor", None)
     if monitor:
         m_status = monitor.status()
+        health_state = m_status.get("health_state", status_dict["health_state"])
         status_dict.update(
             {
                 "sink": m_status.get("sink", status_dict["sink"]),
-                "health_state": m_status.get(
-                    "health_state", status_dict["health_state"]
-                ),
+                "health_state": health_state,
                 "device_name": m_status.get("device_name", status_dict["device_name"]),
-                "connected_mac": m_status.get(
-                    "device_mac", status_dict["connected_mac"]
+                "connected_mac": (
+                    m_status.get("device_mac") if health_state == "connected" else None
                 ),
             }
         )
@@ -90,8 +93,26 @@ async def get_status(request: Request) -> dict:
     return status_dict
 
 
+async def _note_connected_if_remembered(request: Request, manager, mac: str) -> None:
+    """Tell the live monitor about a panel-confirmed connect (T10).
+
+    Only when ``mac`` is the remembered speaker; without a monitor nothing
+    happens. Synchronous — the panel must not wait for the next poll.
+    """
+    monitor = getattr(request.app.state, "bt_monitor", None)
+    if monitor is None:
+        return
+    last = await manager.get_last_speaker()
+    if (
+        last is not None
+        and isinstance(last.get("mac"), str)
+        and last["mac"].upper() == mac.upper()
+    ):
+        monitor.note_connected(mac, last.get("name"))
+
+
 @router.post("/pair")
-async def pair_speaker(body: BtPairRequest) -> dict:
+async def pair_speaker(request: Request, body: BtPairRequest) -> dict:
     """Pair a new Bluetooth speaker (BT-02).
 
     Delegates to the per-request manager's ``pair(mac, name)``; the bt
@@ -100,22 +121,52 @@ async def pair_speaker(body: BtPairRequest) -> dict:
     MAC never reaches this handler: the pydantic ``_MAC`` pattern on
     ``BtPairRequest`` yields HTTP 422 first (Pitfall 5, T-27-01).
     """
-    return await create_bt_manager().pair(body.mac, body.name)
+    manager = create_bt_manager()
+    result = await manager.pair(body.mac, body.name)
+    if result.get("ok"):
+        await _note_connected_if_remembered(request, manager, body.mac)
+    return result
 
 
 @router.post("/connect")
-async def connect_speaker(body: BtConnectRequest) -> dict:
-    """Connect a previously paired speaker (BT-04)."""
-    return await create_bt_manager().connect(body.mac)
+async def connect_speaker(request: Request, body: BtConnectRequest) -> dict:
+    """Connect a previously paired speaker (BT-04).
+
+    ``user=True``: a human pressed «Conectar», so the user-disconnect mark
+    is cleared (T10). The monitor and boot reconnect never pass it.
+    """
+    manager = create_bt_manager()
+    result = await manager.connect(body.mac, user=True)
+    if result.get("ok"):
+        await _note_connected_if_remembered(request, manager, body.mac)
+    return result
 
 
 @router.post("/disconnect")
-async def disconnect_speaker(body: BtConnectRequest | None = None) -> dict:
+async def disconnect_speaker(
+    request: Request, body: BtConnectRequest | None = None
+) -> dict:
     """Disconnect the current speaker and fall back to wired (BT-05)."""
-    return await create_bt_manager().disconnect(body.mac if body else None)
+    manager = create_bt_manager()
+    result = await manager.disconnect(body.mac if body else None)
+    if result.get("ok"):
+        monitor = getattr(request.app.state, "bt_monitor", None)
+        if monitor is not None:
+            monitor.note_disconnected()
+    return result
 
 
 @router.post("/forget")
-async def forget_speaker(body: BtForgetText) -> dict:
+async def forget_speaker(request: Request, body: BtForgetText) -> dict:
     """Forget a paired speaker (BT-03)."""
-    return await create_bt_manager().forget(body.mac)
+    manager = create_bt_manager()
+    result = await manager.forget(body.mac)
+    if result.get("ok"):
+        monitor = getattr(request.app.state, "bt_monitor", None)
+        if monitor is not None:
+            # Only when no speaker is remembered anymore (forgetting the
+            # printer's MAC keeps the speaker memory untouched).
+            last = await manager.get_last_speaker()
+            if last is None:
+                monitor.note_disconnected()
+    return result

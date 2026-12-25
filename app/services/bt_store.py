@@ -37,16 +37,23 @@ class BtDeviceStore:
     def get_last_speaker(self) -> dict | None:
         """Return the last speaker dict, or ``None`` if missing/corrupt.
 
-        Never raises: a missing file or non-JSON/invalid JSON resolves to
-        ``None`` (D-03, threat T-26-03).
+        Never raises: a missing file, an unreadable file (OSError),
+        non-JSON/invalid JSON or non-UTF-8 bytes (ValueError) resolve to
+        ``None`` (D-03, threat T-26-03). A ``last_speaker`` that is not a
+        dict with a string ``mac`` is corrupt too and yields ``None``.
         """
         if not self.path.exists():
             return None
         try:
             data = json.loads(self.path.read_text())
-            return data.get("last_speaker")
-        except (json.JSONDecodeError, TypeError, AttributeError):
+        except (OSError, ValueError, TypeError, AttributeError):
             return None
+        speaker = data.get("last_speaker") if isinstance(data, dict) else None
+        if not isinstance(speaker, dict):
+            return None
+        if not isinstance(speaker.get("mac"), str):
+            return None
+        return speaker
 
     def save_last_speaker(self, name: str, mac: str) -> None:
         """Persist exactly one last speaker, atomically (D-01/D-02/D-03).
@@ -66,6 +73,38 @@ class BtDeviceStore:
                 "last_connected": datetime.now(timezone.utc).isoformat(),
             }
         }
+        tmp = self.path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(data, indent=2))
+        os.replace(tmp, self.path)
+
+    def set_user_disconnected(self, mac: str, value: bool) -> None:
+        """Set/clear the ``user_disconnected`` mark inside ``last_speaker``.
+
+        The mark lives INSIDE the stored speaker dict: ``value=True`` writes
+        ``"user_disconnected": true``; ``value=False`` removes the key (it is
+        never written as false). No-op when the stored speaker is not ``mac``
+        (compared case-insensitively) or when nothing valid is stored. Other
+        fields are preserved; the write is atomic like the others.
+        """
+        if not self.path.exists():
+            return
+        try:
+            data = json.loads(self.path.read_text())
+        except (OSError, ValueError, TypeError, AttributeError):
+            return
+        if not isinstance(data, dict):
+            return
+        speaker = data.get("last_speaker")
+        if not isinstance(speaker, dict):
+            return
+        if not isinstance(speaker.get("mac"), str):
+            return
+        if speaker["mac"].upper() != mac.upper():
+            return
+        if value:
+            speaker["user_disconnected"] = True
+        else:
+            speaker.pop("user_disconnected", None)
         tmp = self.path.with_suffix(".json.tmp")
         tmp.write_text(json.dumps(data, indent=2))
         os.replace(tmp, self.path)

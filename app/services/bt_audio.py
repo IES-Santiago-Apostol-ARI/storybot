@@ -14,6 +14,11 @@ import asyncio
 import json
 import sys
 
+# Bounded wait for a single pactl invocation. A hung pactl (unreachable
+# PipeWire/PulseAudio server) must not stall the monitor/boot loops forever —
+# same pattern as wifi_manager._run_nmcli.
+PACTL_TIMEOUT_S = 3.0
+
 
 async def _run_pactl(*args: str) -> tuple[str, str, int]:
     """Run a pactl command and return ``(stdout, stderr, returncode)``.
@@ -21,6 +26,8 @@ async def _run_pactl(*args: str) -> tuple[str, str, int]:
     Direct clone of ``wifi_manager._run_nmcli`` (swap binary ``nmcli`` -> ``pactl``).
     Uses ``create_subprocess_exec`` with an arg LIST — never invokes a shell — so a
     MAC/card/sink string can never break out into a shell (PLAT-02 / T-27-01).
+    A hung pactl is killed after ``PACTL_TIMEOUT_S`` and reported as
+    ``("", "timeout", -1)``.
     """
     proc = await asyncio.create_subprocess_exec(
         "pactl",
@@ -28,7 +35,15 @@ async def _run_pactl(*args: str) -> tuple[str, str, int]:
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
     )
-    stdout, stderr = await proc.communicate()
+    try:
+        stdout, stderr = await asyncio.wait_for(
+            proc.communicate(), timeout=PACTL_TIMEOUT_S
+        )
+    except asyncio.TimeoutError:
+        proc.kill()
+        await proc.wait()
+        _log_event("bt_pactl_timeout", args=list(args))
+        return ("", "timeout", -1)
     return (
         stdout.decode().strip(),
         stderr.decode().strip(),
