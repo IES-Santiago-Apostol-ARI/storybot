@@ -22,6 +22,7 @@ from app.routers.updates import router as updates_router
 from app.routers.wifi import router as wifi_router
 from app.services.capability_probe import probe_capability
 from app.services.hardware_manager import HardwareManager
+from app.services.origin_guard import OriginGuardMiddleware
 from app.services.story_generator import StoryGenerator
 from app.services.story_manager import StoryManager
 from app.services.swap_orchestrator import SwapOrchestrator
@@ -440,6 +441,9 @@ class NoStoreApiMiddleware:
         await self.app(scope, receive, send_no_store)
 
 
+# Added BEFORE NoStoreApiMiddleware: the last added is the outermost, so the
+# guard's 403 rejections also carry Cache-Control: no-store.
+app.add_middleware(OriginGuardMiddleware)
 app.add_middleware(NoStoreApiMiddleware)
 
 
