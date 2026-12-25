@@ -142,6 +142,65 @@ class TestLastCoverOnEnded:
         assert not (tmp / "last-cover").exists()
 
 
+class TestInvalidStoryColor:
+    """T20b: an invalid story led_color falls back to the AI-story default
+    color (settings.led_accum_color) instead of raising 500 — and instead of
+    leaving rgb None, which would make the engine repeat the PREVIOUS
+    story's color."""
+
+    @pytest.fixture
+    def client(self, monkeypatch):
+        from types import SimpleNamespace
+
+        from app.dependencies import get_story_manager
+
+        story = SimpleNamespace(id="s1", title="t", led_color=None, cover_image=None)
+        sm = SimpleNamespace(
+            get_story=lambda _id: story, get_story_by_nfc=lambda _u: None
+        )
+        app.dependency_overrides[get_story_manager] = lambda: sm
+        with TestClient(app) as c:
+            yield c, story
+        app.dependency_overrides.pop(get_story_manager, None)
+
+    def _post_playback(self, c):
+        return c.post(
+            "/api/system/led/state", json={"state": "playback", "story_id": "s1"}
+        )
+
+    @pytest.mark.parametrize("bad", ["rojo", "#12", "#-1-1-1", "#GGGGGG"])
+    def test_invalid_color_falls_back_to_default(self, client, bad):
+        """(*) Invalid colors -> 200 with the default accum color."""
+        from app.config import get_settings
+        from app.services.led_effects import hex_to_rgb
+
+        c, story = client
+        story.led_color = bad
+        response = self._post_playback(c)
+        assert response.status_code == 200
+        expected = list(hex_to_rgb(get_settings().led_accum_color))
+        assert response.json()["rgb"] == expected
+
+    @pytest.mark.parametrize(
+        "good,expected", [("#FF0000", [255, 0, 0]), ("00FF00", [0, 255, 0])]
+    )
+    def test_valid_color_still_resolves(self, client, good, expected):
+        """Valid colors, with and without '#', resolve as today."""
+        c, story = client
+        story.led_color = good
+        response = self._post_playback(c)
+        assert response.status_code == 200
+        assert response.json()["rgb"] == expected
+
+    def test_story_without_color_stays_none(self, client):
+        """A story without led_color keeps rgb None (engine fallback)."""
+        c, story = client
+        story.led_color = None
+        response = self._post_playback(c)
+        assert response.status_code == 200
+        assert response.json()["rgb"] is None
+
+
 class TestLastCoverOnInterrupted:
     """A recorded story abandoned mid-playback (kiosk drops to 'idle' with no
     story id) also refreshes last-cover, so the image button can print it

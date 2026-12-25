@@ -566,3 +566,49 @@ class TestNFCRetryResilience:
         assert subs == [cb]
         subs.clear()
         assert service.subscribers() == [cb]
+
+
+class TestRealNFCServiceCheckPresence:
+    """T20b: check_presence() — reader unplugged during use.
+
+    (*) _check_availability patched: available -> unplugged -> replugged.
+    No pcscd, no real readers touched.
+    """
+
+    @pytest.mark.asyncio
+    async def test_unplug_then_replug_reports_not_connected(self, monkeypatch):
+        state = {"present": True}
+        monkeypatch.setattr(
+            RealNFCService, "_check_availability", lambda self: state["present"]
+        )
+        svc = RealNFCService()
+        # Available at init; _reader_present starts as None.
+        assert svc._available is True
+        assert svc._reader_present is None
+
+        await svc.check_presence()
+        assert svc._reader_present is True
+        assert (await svc.get_status())["status"] == "idle"
+
+        # Unplugged during use: _available never flips, but the status does.
+        state["present"] = False
+        await svc.check_presence()
+        assert svc._reader_present is False
+        assert (await svc.get_status())["status"] == "not_connected"
+        assert svc._available is True  # unchanged
+
+        # Replugged: back to idle/ok.
+        state["present"] = True
+        await svc.check_presence()
+        assert svc._reader_present is True
+        assert (await svc.get_status())["status"] == "idle"
+        assert svc._available is True
+
+    @pytest.mark.asyncio
+    async def test_check_presence_skipped_when_not_available(self, monkeypatch):
+        """_available False -> check_presence is a no-op (_reader_present None)."""
+        monkeypatch.setattr(RealNFCService, "_check_availability", lambda self: False)
+        svc = RealNFCService()
+        assert svc._available is False
+        await svc.check_presence()
+        assert svc._reader_present is None

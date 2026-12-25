@@ -11,9 +11,11 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field, field_validator
 from sse_starlette import EventSourceResponse
 
+from app.config import get_settings
 from app.dependencies import get_hardware, get_led_animator, get_story_manager
 from app.models.system import SystemStatus
 from app.services.hardware_manager import HardwareManager, RescanInProgressError
+from app.services.health_beacon import is_hardware_down
 from app.services.led_animator import Mode
 from app.services.led_effects import hex_to_rgb
 from app.services.platform_detect import detect_platform
@@ -68,30 +70,6 @@ class LEDStateRequest(BaseModel):
     state: LEDState
     story_id: str | None = None
     nfc_uid: str | None = None
-
-
-def _load_story_params(story_id: str | None) -> list[dict]:
-    """Load generation parameters for a story (D-07/D-10).
-
-    Curated ``Story`` objects carry no ``parameters`` field; AI-generated
-    stories persist them under ``content/generated/<id>/story.json``. Returns
-    the saved ``parameters`` list when that file exists, else ``[]`` (a curated
-    story yields ``[]`` and the image button falls back to a title-based prompt).
-    """
-    if not story_id:
-        return []
-    import json
-    from pathlib import Path
-
-    path = Path("content/generated") / story_id / "story.json"
-    if not path.exists():
-        return []
-    try:
-        data = json.loads(path.read_text())
-        params = data.get("parameters", [])
-        return params if isinstance(params, list) else []
-    except Exception:
-        return []
 
 
 @router.get("/status", response_model=SystemStatus)
@@ -155,14 +133,10 @@ async def rescan_hardware(
         raise HTTPException(
             status_code=409, detail="Ya hay un reescaneo de hardware en curso"
         )
-    # Same criterion as main.py: any service reporting "error" lights the
-    # idle-only warning beacon.
+    # Same criterion as main.py: any service reporting "error" (or an absent
+    # NFC reader) lights the idle-only warning beacon.
     if animator is not None:
-        any_down = any(
-            svc.get("status") == "error"
-            for svc in status_dict.get("hardware", {}).values()
-        )
-        animator.set_health(down=any_down)
+        animator.set_health(down=is_hardware_down(status_dict))
     status_dict["platform"] = detect_platform()
     return SystemStatus(**status_dict)
 
@@ -270,22 +244,28 @@ async def set_led_state(
     elif request.story_id:
         story = await asyncio.to_thread(story_manager.get_story, request.story_id)
     if story is not None and getattr(story, "led_color", None):
-        rgb = hex_to_rgb(story.led_color)
+        led_color = story.led_color
+        if re.fullmatch(r"#?[0-9A-Fa-f]{6}", led_color):
+            rgb = hex_to_rgb(led_color)
+        else:
+            # Invalid color: fall back to the AI-story default color instead
+            # of raising 500 — and instead of leaving rgb None, which would
+            # make the engine repeat the PREVIOUS story's color.
+            rgb = hex_to_rgb(get_settings().led_accum_color)
 
     state = request.state
 
     # KIOSK-01 (D-06/D-07): track the currently-playing story server-side by
-    # piggybacking this handler. Set a minimal snapshot {story_id, params,
-    # title} on app.state.playback on PLAYBACK (reusing the story resolved
-    # above — its title feeds the image button's D-10 fallback); clear it on
-    # IDLE/ENDED; leave it untouched on PAUSE/RESUME.
+    # piggybacking this handler. Set a minimal snapshot {story_id, title} on
+    # app.state.playback on PLAYBACK (reusing the story resolved above — its
+    # title feeds the image button's D-10 fallback); clear it on IDLE/ENDED;
+    # leave it untouched on PAUSE/RESUME.
     previous = getattr(http_request.app.state, "playback", None)
     if state == LEDState.PLAYBACK:
         if story is not None:
             resolved_story_id = getattr(story, "id", None)
             http_request.app.state.playback = {
                 "story_id": resolved_story_id,
-                "params": _load_story_params(resolved_story_id),
                 "title": getattr(story, "title", "") or "",
                 "has_own_cover": bool(getattr(story, "cover_image", None)),
                 "cover_image": getattr(story, "cover_image", None),

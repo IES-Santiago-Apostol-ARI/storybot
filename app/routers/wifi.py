@@ -6,7 +6,7 @@ import sys
 from fastapi import APIRouter
 
 from app.models.wifi import WifiConnectRequest, WifiNetwork, WifiStatus
-from app.services.wifi_manager import create_wifi_manager
+from app.services.wifi_manager import WifiPasswordRequiredError, create_wifi_manager
 
 router = APIRouter(prefix="/api/wifi", tags=["wifi"])
 
@@ -34,6 +34,10 @@ async def connect_network(body: WifiConnectRequest) -> dict:
         if success:
             return {"ok": True}
         return {"ok": False, "error": "connection_failed"}
+    except WifiPasswordRequiredError:
+        # The SSID is not logged again: the user simply left the password
+        # empty on a secure network — nothing was touched, nothing to report.
+        return {"ok": False, "error": "password_required"}
     except Exception as e:
         print(
             json.dumps(

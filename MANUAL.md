@@ -117,6 +117,7 @@ La tira LED acompaña lo que está pasando. Estos son los estados:
 |-----|-------------|
 | Barrido de izquierda a derecha | El robot está arrancando. |
 | Brillo cálido tenue y estable | En reposo, esperando una tarjeta o un toque. |
+| Primera luz en ámbar con el robot en reposo | Algún servicio de hardware ha fallado, o el lector de tarjetas NFC está desconectado. |
 | Color del cuento, subiendo y bajando suavemente | Cuento sonando (cada cuento tiene su color configurado). |
 | Mismo color, congelado sin latir | Cuento en pausa. |
 | Destello blanco corto | Se ha leído una tarjeta de cuento. |

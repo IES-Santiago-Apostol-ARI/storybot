@@ -50,7 +50,9 @@ class HardwareManager:
         """
         hardware_states = {}
 
-        for name, service in self._services.items():
+        # Snapshot the dicts: there are awaits inside the loops and a
+        # concurrent rescan would mutate them mid-iteration.
+        for name, service in list(self._services.items()):
             try:
                 service_status = await service.get_status()
                 hardware_states[name] = HardwareState(**service_status)
@@ -65,7 +67,7 @@ class HardwareManager:
 
         # Services whose detection failed are not registered, but the boot
         # warning light (status == "error") must keep shining for them.
-        for name, message in self._failed.items():
+        for name, message in list(self._failed.items()):
             hardware_states[name] = HardwareState(
                 name=name,
                 is_mock=False,

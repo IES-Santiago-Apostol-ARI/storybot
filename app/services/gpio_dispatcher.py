@@ -48,7 +48,7 @@ class GpioDispatcher:
         led_animator: LedAnimator for rainbow ack / Mode.ERROR feedback, or None.
         printer: PrinterService for the image button, or None (error blink).
         playback_holder: object exposing a mutable ``.playback`` attribute that
-            holds the current PlaybackState snapshot ``{story_id, params, title}``
+            holds the current PlaybackState snapshot ``{story_id, title, cover_image}``
             or None. In production this is ``app.state``; in unit tests it is a
             small stand-in. The dispatcher reads it live so it always sees the
             current story.

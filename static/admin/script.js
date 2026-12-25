@@ -2229,7 +2229,9 @@ async function submitWifiConnect(event) {
             scanWifiNetworks();
         } else {
             let errorMsg;
-            if (data.error === 'connection_failed') {
+            if (data.error === 'password_required') {
+                errorMsg = 'Esta red necesita contraseña';
+            } else if (data.error === 'connection_failed') {
                 errorMsg = 'No se pudo conectar';
             } else if (data.error === 'ValueError') {
                 errorMsg = 'Contrasena incorrecta';
@@ -2265,6 +2267,8 @@ async function connectWifiDirect(ssid) {
             showMessage('Conectado a ' + ssid, 'success');
             fetchWifiStatus();
             scanWifiNetworks();
+        } else if (data.error === 'password_required') {
+            showMessage('Esta red necesita contraseña', 'error');
         } else {
             showMessage('No se pudo conectar a ' + ssid, 'error');
         }

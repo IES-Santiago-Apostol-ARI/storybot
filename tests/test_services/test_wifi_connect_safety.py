@@ -11,7 +11,13 @@ import asyncio
 import json
 from unittest.mock import patch
 
-from app.services.wifi_manager import TMP_PREFIX, RealWifiManager
+import pytest
+
+from app.services.wifi_manager import (
+    TMP_PREFIX,
+    RealWifiManager,
+    WifiPasswordRequiredError,
+)
 
 IFACE = "wlan0"
 
@@ -468,15 +474,16 @@ async def test_empty_password_unknown_security_treated_as_open():
 
 
 async def test_empty_password_secure_network_refuses_without_touching_anything():
-    """(*) Empty password on a secure network -> False and no command that
-    modifies anything."""
+    """(*) Empty password on a secure network -> WifiPasswordRequiredError
+    and no command that modifies anything."""
     fake = FakeNmcli(
         profiles=[("u-home", "Home", "802-11-wireless", "Home", "yes")],
         active="u-home",
     )
     fake.networks["Home"] = "WPA2"
 
-    assert await _connect(fake, "Home", "") is False
+    with pytest.raises(WifiPasswordRequiredError):
+        await _connect(fake, "Home", "")
     assert not any(a[0] in ("connection", "--wait") for a in fake.calls), fake.calls
     assert fake.active == "u-home"
 

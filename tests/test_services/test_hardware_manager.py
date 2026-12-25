@@ -603,3 +603,40 @@ class TestRescanRelink:
         assert seen["nfc"] is hw.get_service("nfc")
         assert seen["nfc"] is not None
         await hw.shutdown()
+
+
+class TestGetStatusConcurrentMutation:
+    """T20b: get_status iterates over snapshots — a concurrent rescan
+    registering services (or recording failures) mid-loop must not raise."""
+
+    @pytest.mark.asyncio
+    async def test_get_status_survives_registration_during_iteration(self):
+        """(*) Registering a service and a failure while get_status awaits
+        inside its loop does not raise RuntimeError."""
+
+        class SlowService(HardwareService):
+            async def get_status(self) -> dict:
+                # Yield to the event loop while get_status is iterating.
+                await asyncio.sleep(0.02)
+                return {
+                    "name": "slow",
+                    "is_mock": True,
+                    "status": "ok",
+                    "error_message": None,
+                }
+
+        hw = HardwareManager()
+        hw.register_service("slow", SlowService())
+        hw._failed["gone"] = "boom"
+
+        async def mutate() -> None:
+            await asyncio.sleep(0.01)
+            hw.register_service("late", SlowService())
+            hw._failed["new"] = "boom2"
+
+        task = asyncio.create_task(mutate())
+        status = await hw.get_status()  # must not raise
+        await task
+        assert "slow" in status["hardware"]
+        assert "gone" in status["hardware"]
+        await hw.shutdown()

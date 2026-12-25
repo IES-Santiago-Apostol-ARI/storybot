@@ -14,6 +14,14 @@ TMP_PREFIX = "storybot-tmp-"
 _CONNECT_LOCK = asyncio.Lock()
 
 
+class WifiPasswordRequiredError(Exception):
+    """Raised when a secure network needs a password but none was given.
+
+    connect() raises it BEFORE running any command that modifies anything;
+    the router maps it to {"ok": false, "error": "password_required"}.
+    """
+
+
 def _redact_args(args: list[str]) -> list[str]:
     """Return a copy of args with password/PSK values redacted."""
     out = list(args)
@@ -280,8 +288,7 @@ class RealWifiManager(WifiManager):
                     # Unknown network: treat as open instead of guessing WPA.
                     key_mgmt = None
                 elif key_mgmt is not None:
-                    _log_event("wifi_password_required", ssid=ssid)
-                    return False
+                    raise WifiPasswordRequiredError(ssid)
 
             # Snapshot saved profiles BEFORE touching anything.
             wireless = await self._list_wireless_profiles()

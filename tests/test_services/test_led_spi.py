@@ -163,3 +163,55 @@ class TestImportSafety:
         # Now verify calling the encoder doesn't trigger an import.
         out = encode_ws2812([(255, 0, 0)], count=1, cap=1.0, gamma=2.2)
         assert isinstance(out, bytes)
+
+
+class TestEncoderLutCaching:
+    """T20b: the LUT builders are lru_cache'd and their tables read-only;
+    the encoded bytes must be IDENTICAL to the uncached computation."""
+
+    def test_channel_lut_is_cached_and_read_only(self):
+        """(*) Two calls return the SAME table, and it cannot be written."""
+        import pytest
+
+        from app.services.led_spi import _channel_to_spi_lut
+
+        first = _channel_to_spi_lut()
+        second = _channel_to_spi_lut()
+        assert first is second, "channel LUT should be cached (same object)"
+        with pytest.raises(ValueError):
+            first[0, 0] = 0  # read-only table
+
+    def test_gamma_lut_is_cached_and_read_only(self):
+        """(*) Same gamma -> same cached table, read-only."""
+        import pytest
+
+        from app.services.led_spi import _gamma_lut
+
+        first = _gamma_lut(2.2)
+        assert _gamma_lut(2.2) is first, "gamma LUT should be cached"
+        with pytest.raises(ValueError):
+            first[0] = 5  # read-only table
+
+    def test_encoded_bytes_identical_with_and_without_cache(self, monkeypatch):
+        """(*) For several colors and gammas, cached encoding == encoding
+        computed with the uncached (__wrapped__) LUT builders."""
+        from app.services import led_spi
+
+        g_raw = led_spi._gamma_lut.__wrapped__
+        lut_raw = led_spi._channel_to_spi_lut.__wrapped__
+        cases = [
+            ([(255, 0, 0)], 2.2),
+            ([(128, 64, 32)], 1.8),
+            ([(0, 255, 255)], 2.8),
+            ([(17, 200, 90)], 2.2),
+        ]
+        for pixels, gamma in cases:
+            with_cache = led_spi.encode_ws2812(
+                pixels, count=1, cap=0.9, gamma=gamma, order="GRB"
+            )
+            monkeypatch.setattr(led_spi, "_gamma_lut", g_raw)
+            monkeypatch.setattr(led_spi, "_channel_to_spi_lut", lut_raw)
+            without = led_spi.encode_ws2812(
+                pixels, count=1, cap=0.9, gamma=gamma, order="GRB"
+            )
+            assert with_cache == without, f"mismatch for gamma={gamma}"

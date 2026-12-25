@@ -254,15 +254,56 @@ class TestRescanRoute:
         assert health_calls == [True]
 
     def test_rescan_set_health_up_when_all_ok(self, client, monkeypatch):
-        """No failing service → beacon down=False."""
+        """No failing service → beacon down=False.
+
+        The NFC factory is patched to MockNFCService: an absent reader now
+        counts as down (not_connected), and this host may have no reader.
+        """
+        from unittest.mock import patch
+
+        from app.services.nfc_handler import MockNFCService
+
         animator = app.state.led_animator
         health_calls: list[bool] = []
         monkeypatch.setattr(
             animator, "set_health", lambda down: health_calls.append(down)
         )
-        response = client.post("/api/system/rescan")
+        with patch("app.services.nfc_handler.create_nfc_service", MockNFCService):
+            response = client.post("/api/system/rescan")
         assert response.status_code == 200
         assert health_calls == [False]
+
+    def test_rescan_set_health_down_when_reader_absent(self, client, monkeypatch):
+        """(*) An absent NFC reader (not_connected) lights the beacon."""
+        from unittest.mock import patch
+
+        class _AbsentNfc:
+            async def get_status(self):
+                return {
+                    "name": "nfc",
+                    "is_mock": True,
+                    "status": "not_connected",
+                    "error_message": "absent",
+                }
+
+            async def initialize(self):
+                pass
+
+            async def shutdown(self):
+                pass
+
+            def subscribers(self):
+                return []
+
+        animator = app.state.led_animator
+        health_calls: list[bool] = []
+        monkeypatch.setattr(
+            animator, "set_health", lambda down: health_calls.append(down)
+        )
+        with patch("app.services.nfc_handler.create_nfc_service", lambda: _AbsentNfc()):
+            response = client.post("/api/system/rescan")
+        assert response.status_code == 200
+        assert health_calls == [True]
 
     def test_rescan_conflict_when_in_progress(self, client, monkeypatch):
         """A second rescan while one is in flight answers 409."""
@@ -372,7 +413,7 @@ class TestLEDStatePlaybackTracking:
             self.cover_image = cover_image
 
     def test_playback_state_sets_snapshot(self, client, monkeypatch):
-        """state=playback resolves the story and sets the snapshot (params=[])."""
+        """state=playback resolves the story and sets the snapshot."""
         story = self._StubStory("story-123", "Cuento de Ana")
         monkeypatch.setattr(
             app.state.story_manager,
@@ -391,8 +432,6 @@ class TestLEDStatePlaybackTracking:
         assert snap is not None
         assert snap["story_id"] == "story-123"
         assert snap["title"] == "Cuento de Ana"
-        # Curated story → no content/generated/<id>/story.json → params == [].
-        assert snap["params"] == []
 
     def test_playback_state_idle_clears_snapshot(self, client):
         """state=idle clears app.state.playback back to None."""

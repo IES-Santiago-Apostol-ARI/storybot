@@ -1,5 +1,7 @@
 """Tests for WiFi API endpoints — scan, connect, disconnect, status."""
 
+import re
+from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -186,6 +188,27 @@ class TestWifiConnect:
         )
         assert response.status_code == 422
 
+    def test_connect_password_required_returns_password_required(
+        self, mock_factory, client, capsys
+    ):
+        """(*) Missing password on a secure network -> {"ok": false, "error":
+        "password_required"}, and the SSID is NOT logged again."""
+        from app.services.wifi_manager import WifiPasswordRequiredError
+
+        mock_factory.return_value = _mock_wifi_manager(
+            connect_side_effect=WifiPasswordRequiredError("Home")
+        )
+        response = client.post(
+            "/api/wifi/connect",
+            json={"ssid": "Home", "password": ""},
+        )
+        assert response.status_code == 200
+        data = response.json()
+        assert data["ok"] is False
+        assert data["error"] == "password_required"
+        captured = capsys.readouterr()
+        assert "Home" not in captured.err
+
     def test_connect_passes_ssid_and_password_to_manager(self, mock_factory, client):
         """Router passes body.ssid and body.password to manager.connect()."""
         mgr = _mock_wifi_manager(connect_return=True)
@@ -293,3 +316,28 @@ class TestWifiRouterRegistration:
         mock_factory.return_value = _mock_wifi_manager()
         response = client.get("/api/wifi/status")
         assert response.status_code != 404
+
+
+class TestWifiJsMessages:
+    """T20b: the admin JS shows a dedicated message for password_required
+    (text checks, same style as tests/test_admin/test_printer_admin_js.py)."""
+
+    JS = Path("static/admin/script.js")
+
+    @staticmethod
+    def _fn_body(src: str, name: str) -> str:
+        start = src.index(f"function {name}")
+        nxt = re.search(r"\n(async )?function ", src[start + 1 :])
+        return src[start : start + 1 + nxt.start()] if nxt else src[start:]
+
+    def test_submit_wifi_connect_handles_password_required(self):
+        """(*) submitWifiConnect maps password_required to its message."""
+        body = self._fn_body(self.JS.read_text(encoding="utf-8"), "submitWifiConnect")
+        assert "password_required" in body
+        assert "Esta red necesita contraseña" in body
+
+    def test_connect_wifi_direct_handles_password_required(self):
+        """(*) connectWifiDirect maps password_required to its message."""
+        body = self._fn_body(self.JS.read_text(encoding="utf-8"), "connectWifiDirect")
+        assert "password_required" in body
+        assert "Esta red necesita contraseña" in body

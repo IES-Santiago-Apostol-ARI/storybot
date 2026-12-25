@@ -8,6 +8,7 @@ pcscd manages the device lifecycle at the daemon level, so the firmware hang
 that affected nfcpy (red LED, beeping after close) does not occur here.
 """
 
+import asyncio
 import threading
 import time
 from collections.abc import Callable
@@ -69,6 +70,10 @@ class RealNFCService(NFCService):
         self._observer = None
         self._last_uid_time: dict[str, float] = {}
         self._available = self._check_availability()
+        # Last check_presence() result: None = never checked (or cleared by a
+        # successful retry reconnect), True = reader present, False = reader
+        # unplugged during use. get_status reports not_connected on False.
+        self._reader_present: bool | None = None
         self._shutdown_event = threading.Event()
         self._retry_thread: threading.Thread | None = None
 
@@ -236,9 +241,21 @@ class RealNFCService(NFCService):
         """Check if currently polling."""
         return self._polling
 
+    async def check_presence(self) -> None:
+        """Re-check reader presence off the event loop (health beacon).
+
+        Only meaningful while _available is True: a reader unplugged during
+        use never flips _available back to False, so get_status would keep
+        reporting "ok". The result is recorded in _reader_present; a
+        successful _retry_loop reconnect leaves it None (check_presence
+        never ran while the reader was absent at startup).
+        """
+        if self._available:
+            self._reader_present = await asyncio.to_thread(self._check_availability)
+
     async def get_status(self) -> dict:
         """Get NFC service status."""
-        if not self._available:
+        if not self._available or self._reader_present is False:
             return {
                 "name": "nfc",
                 "is_mock": self.is_mock,

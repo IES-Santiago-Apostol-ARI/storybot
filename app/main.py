@@ -22,6 +22,7 @@ from app.routers.updates import router as updates_router
 from app.routers.wifi import router as wifi_router
 from app.services.capability_probe import probe_capability
 from app.services.hardware_manager import HardwareManager
+from app.services.health_beacon import is_hardware_down, run_health_beacon
 from app.services.origin_guard import OriginGuardMiddleware
 from app.services.story_generator import StoryGenerator
 from app.services.story_manager import StoryIndexError, StoryManager
@@ -218,16 +219,12 @@ async def lifespan(app: FastAPI):
 
         # Phase 33 D-05 / LED-21: feed the idle-only health-beacon status sink.
         # Derive a "a hardware service is down" flag from HardwareManager status
-        # (a service is down when its HardwareState.status == "error") and feed
-        # it via set_health. The beacon's idle-only SUPPRESSION lives in the
-        # engine (D-14) — the lifespan only supplies status.
+        # (is_hardware_down: any service in "error", or an absent NFC reader)
+        # and feed it via set_health. The beacon's idle-only SUPPRESSION lives
+        # in the engine (D-14) — the lifespan only supplies status.
         try:
             hw_status = await hardware.get_status()
-            any_down = any(
-                svc.get("status") == "error"
-                for svc in hw_status.get("hardware", {}).values()
-            )
-            app.state.led_animator.set_health(down=any_down)
+            app.state.led_animator.set_health(down=is_hardware_down(hw_status))
         except Exception as e:
             import json
             import sys
@@ -252,6 +249,15 @@ async def lifespan(app: FastAPI):
             file=sys.stderr,
         )
         app.state.led_animator = None
+
+    # T20b: keep the idle-only beacon fed with the CURRENT hardware state
+    # (set_health is only called at boot/rescan otherwise). Created only when
+    # the engine exists; cancelled + awaited at shutdown BEFORE hardware.shutdown().
+    health_beacon_task = None
+    if getattr(app.state, "led_animator", None) is not None:
+        health_beacon_task = asyncio.create_task(
+            run_health_beacon(hardware, app.state.led_animator)
+        )
 
     # Wire TTS pipeline to loaded engine (D-12 step 8: skip when ai disabled or testing)
     if profile.ai_enabled and not os.environ.get("TESTING"):
@@ -375,6 +381,13 @@ async def lifespan(app: FastAPI):
     if led_animator_task:
         led_animator_task.cancel()
         await asyncio.gather(led_animator_task, return_exceptions=True)
+
+    # T20b: stop the health beacon before closing hardware — it polls
+    # hardware.get_status() and feeds the animator, same reason as the
+    # animator loop itself.
+    if health_beacon_task:
+        health_beacon_task.cancel()
+        await asyncio.gather(health_beacon_task, return_exceptions=True)
 
     # Phase 35 GPIO-05: cancel gpio background task before hardware shutdown.
     if gpio_task:

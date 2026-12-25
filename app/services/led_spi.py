@@ -3,6 +3,8 @@ The encoder is PURE (no spidev, no I/O, x86-runnable).
 SpiWriter lazily imports spidev inside __init__ (aarch64-only dep, D-05).
 """
 
+import functools
+
 import numpy as np
 
 # Frozen constants (D-11)
@@ -19,24 +21,31 @@ ONE_BYTE = 0xFC
 RESET_BYTES = 240
 
 
+@functools.lru_cache(maxsize=8)
 def _gamma_lut(gamma: float) -> np.ndarray:
     """
-    Deterministic 256-entry gamma lookup table.
+    Deterministic 256-entry gamma lookup table (cached per exponent — the
+    render loop calls this every frame).
     Same input exponent -> identical bytes (stable tests).
     """
     idx = np.arange(256, dtype=np.float32)
-    return np.round(255.0 * (idx / 255.0) ** gamma).astype(np.uint8)
+    lut = np.round(255.0 * (idx / 255.0) ** gamma).astype(np.uint8)
+    lut.setflags(write=False)  # cached table: read-only
+    return lut
 
 
+@functools.lru_cache(maxsize=1)
 def _channel_to_spi_lut() -> np.ndarray:
     """
     Build a (256, 8) uint8 array where row v is the 8 SPI bytes encoding
-    WS bit pattern of the 8 bits of v (MSB first).
+    WS bit pattern of the 8 bits of v (MSB first). Cached: the table is
+    constant and the render loop rebuilds it every frame otherwise.
     """
     lut = np.zeros((256, 8), dtype=np.uint8)
     for v in range(256):
         bits = [(ONE_BYTE if (v >> (7 - i)) & 1 else ZERO_BYTE) for i in range(8)]
         lut[v] = bits
+    lut.setflags(write=False)  # cached table: read-only
     return lut
 
 
