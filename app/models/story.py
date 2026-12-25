@@ -27,6 +27,10 @@ class Story(BaseModel):
     transcript: str | None = Field(
         None, description="Speech-to-text transcript of the story audio"
     )
+    parameters: list[dict] | None = Field(
+        None,
+        description="AI story ideas (category/value cards) it was generated from",
+    )
 
 
 class StoryList(BaseModel):

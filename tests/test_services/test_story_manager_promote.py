@@ -154,6 +154,204 @@ class TestStoryManagerPromoteGenerated:
             )
 
 
+class TestPromoteKeepsIdeasAndText:
+    """T18: promoting an AI story keeps its ideas (parameters) and text."""
+
+    def test_promote_keeps_parameters_and_transcript(self, story_manager):
+        """(*) The returned Story and the index entry carry the full ideas
+        and the stripped text of the generated story."""
+        _seed_generated(story_manager, "uuid-a")
+        new_story = story_manager.promote_generated(
+            generated_id="uuid-a",
+            title="La gran aventura",
+            emoji="🐉",
+            led_color="#FF5733",
+        )
+        assert new_story.transcript == "Había una vez"
+        assert new_story.parameters == [{"category": "personaje", "value": "dragón"}]
+        index = json.loads(story_manager.INDEX_FILE.read_text())
+        entry = index["stories"][new_story.id]
+        assert entry["transcript"] == "Había una vez"
+        assert entry["parameters"] == [{"category": "personaje", "value": "dragón"}]
+        listed = story_manager.list_stories()
+        assert listed[0].transcript == "Había una vez"
+        assert listed[0].parameters == [{"category": "personaje", "value": "dragón"}]
+
+    def test_promote_strips_text_around(self, story_manager):
+        d = _seed_generated(story_manager, "uuid-a")
+        sj = json.loads((d / "story.json").read_text())
+        sj["text"] = "  Había una vez un dragón.  "
+        (d / "story.json").write_text(json.dumps(sj))
+        new_story = story_manager.promote_generated(
+            generated_id="uuid-a", title="T", emoji="🐉", led_color="#FF5733"
+        )
+        assert new_story.transcript == "Había una vez un dragón."
+
+    def test_promote_keeps_full_parameter_dicts(self, story_manager):
+        """Extra keys (emoji, label...) of each parameter survive."""
+        d = _seed_generated(story_manager, "uuid-a")
+        sj = json.loads((d / "story.json").read_text())
+        sj["parameters"] = [
+            {
+                "category": "personaje",
+                "value": "dragón",
+                "emoji": "🐉",
+                "label": "Personaje",
+            }
+        ]
+        (d / "story.json").write_text(json.dumps(sj))
+        new_story = story_manager.promote_generated(
+            generated_id="uuid-a", title="T", emoji="🐉", led_color="#FF5733"
+        )
+        assert new_story.parameters == [
+            {
+                "category": "personaje",
+                "value": "dragón",
+                "emoji": "🐉",
+                "label": "Personaje",
+            }
+        ]
+
+    def test_promote_filters_invalid_parameters(self, story_manager):
+        """(*) Only dicts with a non-empty text value are kept; the story is
+        still saved and list_stories() still works afterwards."""
+        d = _seed_generated(story_manager, "uuid-a")
+        sj = json.loads((d / "story.json").read_text())
+        sj["parameters"] = [
+            {"category": "personaje", "value": "dragón"},
+            "no es un dict",
+            {"category": "lugar"},  # sin value
+            {"category": "objeto", "value": ""},  # value vacío
+            {"category": "objeto", "value": "   "},  # solo espacios
+            {"category": "objeto", "value": 42},  # no textual
+            None,
+        ]
+        (d / "story.json").write_text(json.dumps(sj))
+        new_story = story_manager.promote_generated(
+            generated_id="uuid-a", title="T", emoji="🐉", led_color="#FF5733"
+        )
+        assert new_story.parameters == [{"category": "personaje", "value": "dragón"}]
+        assert story_manager.list_stories()[0].id == new_story.id
+
+    def test_promote_all_invalid_parameters_saves_without_them(self, story_manager):
+        d = _seed_generated(story_manager, "uuid-a")
+        sj = json.loads((d / "story.json").read_text())
+        sj["parameters"] = ["basura", 7, {"value": ""}]
+        (d / "story.json").write_text(json.dumps(sj))
+        new_story = story_manager.promote_generated(
+            generated_id="uuid-a", title="T", emoji="🐉", led_color="#FF5733"
+        )
+        assert new_story.parameters is None
+        index = json.loads(story_manager.INDEX_FILE.read_text())
+        assert "parameters" not in index["stories"][new_story.id]
+        assert story_manager.list_stories()[0].id == new_story.id
+
+    def test_promote_parameters_not_a_list(self, story_manager):
+        d = _seed_generated(story_manager, "uuid-a")
+        sj = json.loads((d / "story.json").read_text())
+        sj["parameters"] = {"category": "personaje", "value": "dragón"}
+        (d / "story.json").write_text(json.dumps(sj))
+        new_story = story_manager.promote_generated(
+            generated_id="uuid-a", title="T", emoji="🐉", led_color="#FF5733"
+        )
+        assert new_story.parameters is None
+        assert story_manager.list_stories()[0].id == new_story.id
+
+    def test_promote_empty_parameters_list_saves_none(self, story_manager):
+        d = _seed_generated(story_manager, "uuid-a")
+        sj = json.loads((d / "story.json").read_text())
+        sj["parameters"] = []
+        (d / "story.json").write_text(json.dumps(sj))
+        new_story = story_manager.promote_generated(
+            generated_id="uuid-a", title="T", emoji="🐉", led_color="#FF5733"
+        )
+        assert new_story.parameters is None
+        index = json.loads(story_manager.INDEX_FILE.read_text())
+        assert "parameters" not in index["stories"][new_story.id]
+
+    def test_promote_unreadable_story_json_still_saves(self, story_manager):
+        """A story.json that is not JSON does not block the promotion."""
+        d = _seed_generated(story_manager, "uuid-a")
+        (d / "story.json").write_text("{esto no es json")
+        new_story = story_manager.promote_generated(
+            generated_id="uuid-a", title="T", emoji="🐉", led_color="#FF5733"
+        )
+        assert new_story.transcript is None
+        assert new_story.parameters is None
+        assert story_manager.list_stories()[0].id == new_story.id
+
+    def test_promote_story_json_not_a_dict_still_saves(self, story_manager):
+        d = _seed_generated(story_manager, "uuid-a")
+        (d / "story.json").write_text(json.dumps([1, 2, 3]))
+        new_story = story_manager.promote_generated(
+            generated_id="uuid-a", title="T", emoji="🐉", led_color="#FF5733"
+        )
+        assert new_story.transcript is None
+        assert new_story.parameters is None
+        assert story_manager.list_stories()[0].id == new_story.id
+
+    def test_promote_story_json_without_text_still_saves(self, story_manager):
+        d = _seed_generated(story_manager, "uuid-a")
+        sj = json.loads((d / "story.json").read_text())
+        del sj["text"]
+        (d / "story.json").write_text(json.dumps(sj))
+        new_story = story_manager.promote_generated(
+            generated_id="uuid-a", title="T", emoji="🐉", led_color="#FF5733"
+        )
+        assert new_story.transcript is None
+        assert new_story.parameters == [{"category": "personaje", "value": "dragón"}]
+
+    def test_promote_blank_text_saves_no_transcript(self, story_manager):
+        d = _seed_generated(story_manager, "uuid-a")
+        sj = json.loads((d / "story.json").read_text())
+        sj["text"] = "   "
+        (d / "story.json").write_text(json.dumps(sj))
+        new_story = story_manager.promote_generated(
+            generated_id="uuid-a", title="T", emoji="🐉", led_color="#FF5733"
+        )
+        assert new_story.transcript is None
+        index = json.loads(story_manager.INDEX_FILE.read_text())
+        assert "transcript" not in index["stories"][new_story.id]
+
+
+class TestCreateStoryOptionalIdeas:
+    """T18: create_story gains transcript/parameters; hand-made stories are
+    saved exactly as before when they are not given."""
+
+    def test_create_story_without_new_params_has_no_keys(self, story_manager):
+        story = story_manager.create_story(
+            id="s1",
+            title="T",
+            emoji="🐉",
+            led_color="#FF5733",
+            audio_file="audio.mp3",
+        )
+        assert story.transcript is None
+        assert story.parameters is None
+        index = json.loads(story_manager.INDEX_FILE.read_text())
+        entry = index["stories"]["s1"]
+        assert "transcript" not in entry
+        assert "parameters" not in entry
+
+    def test_create_story_with_transcript_and_parameters(self, story_manager):
+        params = [{"category": "personaje", "value": "dragón"}]
+        story = story_manager.create_story(
+            id="s1",
+            title="T",
+            emoji="🐉",
+            led_color="#FF5733",
+            audio_file="audio.mp3",
+            transcript="Había una vez",
+            parameters=params,
+        )
+        assert story.transcript == "Había una vez"
+        assert story.parameters == params
+        index = json.loads(story_manager.INDEX_FILE.read_text())
+        entry = index["stories"]["s1"]
+        assert entry["transcript"] == "Había una vez"
+        assert entry["parameters"] == params
+
+
 class TestStoryManagerPromoteGeneratedConcurrent:
     def test_concurrent_promote_same_id_only_one_wins(self, story_manager):
         _seed_generated(story_manager, "uuid-a", n_segments=2)

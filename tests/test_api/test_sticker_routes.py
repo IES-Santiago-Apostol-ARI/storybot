@@ -290,3 +290,192 @@ class TestPostSticker:
         assert resp.status_code == 200
         assert _failed_reason(resp.text) == stickers.BUSY_REASON
         mock_orchestrator.generate_cover_for_story.assert_not_awaited()
+
+
+class TestPostStickerUsesStoryIdeas:
+    """T18: without a hint the sticker is drawn from the story's ideas
+    (parameters), not from its title."""
+
+    IDEAS = [
+        {"category": "personaje", "value": "dragón"},
+        {"category": "lugar", "value": "castillo"},
+    ]
+
+    def _story_with_ideas(self, mock_story_manager, parameters):
+        mock_story_manager.get_story.return_value = SimpleNamespace(
+            title="La gran aventura",
+            cover_image="cover-orig.png",
+            parameters=parameters,
+        )
+
+    def test_ideas_used_without_hint(
+        self, mock_story_manager, mock_orchestrator, ai_enabled, monkeypatch
+    ):
+        """(*) build_cover_prompt receives the story's ideas and the
+        sticker_started subject names them."""
+        from app.routers import stickers
+
+        self._story_with_ideas(mock_story_manager, self.IDEAS)
+        prompt_mock = AsyncMock(return_value=("pos", "neg"))
+        monkeypatch.setattr(stickers, "build_cover_prompt", prompt_mock)
+        client = TestClient(app)
+        resp = client.post(f"/api/stories/{STORY_ID}/sticker", json={})
+        assert resp.status_code == 200
+        prompt_mock.assert_awaited_once_with(self.IDEAS)
+        started = next(
+            e["sticker_started"] for e in _events(resp.text) if "sticker_started" in e
+        )
+        assert started["subject"] == "dragón, castillo"
+
+    def test_hint_wins_over_ideas(
+        self, mock_story_manager, mock_orchestrator, ai_enabled, monkeypatch
+    ):
+        from app.routers import stickers
+
+        self._story_with_ideas(mock_story_manager, self.IDEAS)
+        prompt_mock = AsyncMock(return_value=("pos", "neg"))
+        monkeypatch.setattr(stickers, "build_cover_prompt", prompt_mock)
+        client = TestClient(app)
+        resp = client.post(f"/api/stories/{STORY_ID}/sticker", json={"hint": "un gato"})
+        assert resp.status_code == 200
+        prompt_mock.assert_awaited_once_with(
+            [{"category": "personaje", "value": "un gato"}]
+        )
+        started = next(
+            e["sticker_started"] for e in _events(resp.text) if "sticker_started" in e
+        )
+        assert started["subject"] == "un gato"
+
+    def test_blank_hint_falls_back_to_ideas(
+        self, mock_story_manager, mock_orchestrator, ai_enabled, monkeypatch
+    ):
+        from app.routers import stickers
+
+        self._story_with_ideas(mock_story_manager, self.IDEAS)
+        prompt_mock = AsyncMock(return_value=("pos", "neg"))
+        monkeypatch.setattr(stickers, "build_cover_prompt", prompt_mock)
+        client = TestClient(app)
+        resp = client.post(f"/api/stories/{STORY_ID}/sticker", json={"hint": "   "})
+        assert resp.status_code == 200
+        prompt_mock.assert_awaited_once_with(self.IDEAS)
+
+    def test_title_used_without_ideas(
+        self, mock_story_manager, mock_orchestrator, ai_enabled, monkeypatch
+    ):
+        from app.routers import stickers
+
+        self._story_with_ideas(mock_story_manager, None)
+        prompt_mock = AsyncMock(return_value=("pos", "neg"))
+        monkeypatch.setattr(stickers, "build_cover_prompt", prompt_mock)
+        client = TestClient(app)
+        resp = client.post(f"/api/stories/{STORY_ID}/sticker", json={})
+        assert resp.status_code == 200
+        prompt_mock.assert_awaited_once_with(
+            [{"category": "personaje", "value": "La gran aventura"}]
+        )
+
+    def test_empty_ideas_list_uses_title(
+        self, mock_story_manager, mock_orchestrator, ai_enabled, monkeypatch
+    ):
+        from app.routers import stickers
+
+        self._story_with_ideas(mock_story_manager, [])
+        prompt_mock = AsyncMock(return_value=("pos", "neg"))
+        monkeypatch.setattr(stickers, "build_cover_prompt", prompt_mock)
+        client = TestClient(app)
+        resp = client.post(f"/api/stories/{STORY_ID}/sticker", json={})
+        assert resp.status_code == 200
+        prompt_mock.assert_awaited_once_with(
+            [{"category": "personaje", "value": "La gran aventura"}]
+        )
+
+    def test_busy_with_ideas_does_not_translate(
+        self, mock_story_manager, mock_orchestrator, ai_enabled, monkeypatch
+    ):
+        """(*) Occupied robot: build_cover_prompt is never called, even with
+        ideas to translate."""
+        from app.routers import stickers
+
+        self._story_with_ideas(mock_story_manager, self.IDEAS)
+        mock_orchestrator.is_busy.return_value = True
+        prompt_mock = AsyncMock()
+        monkeypatch.setattr(stickers, "build_cover_prompt", prompt_mock)
+        client = TestClient(app)
+        resp = client.post(f"/api/stories/{STORY_ID}/sticker", json={})
+        assert resp.status_code == 200
+        assert _failed_reason(resp.text) == stickers.BUSY_REASON
+        prompt_mock.assert_not_awaited()
+
+
+class TestStickerEndToEnd:
+    """(*) T18: save an AI story, then ask for its sticker — the drawing
+    receives the story's ideas."""
+
+    def test_promoted_story_sticker_gets_ideas(
+        self, tmp_path, mock_orchestrator, ai_enabled, monkeypatch
+    ):
+        import wave
+
+        from app.routers import stickers
+        from app.services.story_manager import StoryManager
+
+        content = tmp_path / "content" / "stories"
+        content.mkdir(parents=True)
+        generated = tmp_path / "content" / "generated"
+        generated.mkdir(parents=True)
+        sm = StoryManager()
+        sm.CONTENT_DIR = content
+        sm.GENERATED_DIR = generated
+        sm.INDEX_FILE = content / "stories.json"
+        sm.INDEX_FILE.write_text(
+            json.dumps({"version": 1, "stories": {}, "nfc_to_story": {}})
+        )
+        app.state.story_manager = sm
+        try:
+            # Seed a generated story about a dragon in a castle.
+            d = generated / "uuid-a"
+            audio = d / "audio"
+            audio.mkdir(parents=True)
+            with wave.open(str(audio / "000.wav"), "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(22050)
+                wf.writeframes(b"\x00\x00" * 100)
+            (d / "story.json").write_text(
+                json.dumps(
+                    {
+                        "id": "uuid-a",
+                        "text": "Había una vez",
+                        "parameters": [
+                            {"category": "personaje", "value": "dragón"},
+                            {"category": "lugar", "value": "castillo"},
+                        ],
+                    }
+                )
+            )
+            story = sm.promote_generated(
+                generated_id="uuid-a",
+                title="La gran aventura",
+                emoji="🐉",
+                led_color="#FF5733",
+            )
+
+            prompt_mock = AsyncMock(return_value=("pos", "neg"))
+            monkeypatch.setattr(stickers, "build_cover_prompt", prompt_mock)
+            client = TestClient(app)
+            resp = client.post(f"/api/stories/{story.id}/sticker", json={})
+            assert resp.status_code == 200
+            prompt_mock.assert_awaited_once_with(
+                [
+                    {"category": "personaje", "value": "dragón"},
+                    {"category": "lugar", "value": "castillo"},
+                ]
+            )
+            started = next(
+                e["sticker_started"]
+                for e in _events(resp.text)
+                if "sticker_started" in e
+            )
+            assert started["subject"] == "dragón, castillo"
+        finally:
+            delattr(app.state, "story_manager")

@@ -344,6 +344,8 @@ class StoryManager:
         audio_file: str,
         nfc_uid: str | None = None,
         cover_image: str | None = None,
+        transcript: str | None = None,
+        parameters: list[dict] | None = None,
     ) -> Story:
         """Create a new story.
 
@@ -355,6 +357,8 @@ class StoryManager:
             audio_file: Audio file name
             nfc_uid: Optional NFC card UID
             cover_image: Optional cover image file name
+            transcript: Optional story text (AI stories)
+            parameters: Optional AI story ideas (category/value cards)
 
         Returns:
             Created Story object
@@ -372,6 +376,12 @@ class StoryManager:
                 "nfc_uid": nfc_uid,
                 "created_at": datetime.now(timezone.utc).isoformat(),
             }
+            # Only AI stories carry these: a hand-made story is saved exactly
+            # as before, without the keys.
+            if transcript is not None:
+                story_data["transcript"] = transcript
+            if parameters is not None:
+                story_data["parameters"] = parameters
 
             index["stories"][id] = story_data
 
@@ -747,6 +757,38 @@ class StoryManager:
         )
         return True
 
+    @staticmethod
+    def _read_generated_meta(src_dir: Path) -> tuple[str | None, list[dict] | None]:
+        """Read text and ideas from a generated story's story.json.
+
+        Returns ``(transcript, parameters)``, either of which may be None.
+        An unreadable story.json, one that is not a dict, or malformed
+        fields never block the promotion: they yield (None, None). Only
+        parameters that are dicts with a non-empty text ``value`` are kept —
+        an invalid entry in the index would make ``Story(...)`` fail and take
+        the whole story list down with it.
+        """
+        try:
+            data = json.loads((src_dir / "story.json").read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            return None, None
+        if not isinstance(data, dict):
+            return None, None
+        text = data.get("text")
+        transcript = text.strip() if isinstance(text, str) and text.strip() else None
+        raw_params = data.get("parameters")
+        parameters: list[dict] | None = None
+        if isinstance(raw_params, list):
+            valid = [
+                p
+                for p in raw_params
+                if isinstance(p, dict)
+                and isinstance(p.get("value"), str)
+                and p["value"].strip()
+            ]
+            parameters = valid or None
+        return transcript, parameters
+
     def promote_generated(
         self,
         generated_id: str,
@@ -772,6 +814,10 @@ class StoryManager:
             src_dir = self.GENERATED_DIR / generated_id
             if not src_dir.exists() or not (src_dir / "story.json").exists():
                 raise FileNotFoundError(f"generated story {generated_id} not found")
+
+            # Read the ideas and the text BEFORE creating anything: a damaged
+            # story.json must not leave an orphan curated folder behind.
+            transcript, parameters = self._read_generated_meta(src_dir)
 
             audio_dir = src_dir / "audio"
             segments = sorted(audio_dir.glob("*.wav")) if audio_dir.exists() else []
@@ -845,6 +891,8 @@ class StoryManager:
                 led_color=led_color,
                 audio_file="narration.wav",
                 cover_image=cover_image_field,
+                transcript=transcript,
+                parameters=parameters,
             )
 
             # Delete-on-promote.

@@ -140,15 +140,23 @@ async def generate_sticker(
     # Check busy BEFORE building the prompt: the translation uses the same
     # llama-server, so a busy robot must not even start the translation.
     busy = orchestrator.is_busy()
-    subject = (body.hint or story.title or "").strip()
+    # Prompt source, in order: the hint, the story's ideas (the same
+    # parameters the cover uses), then the title.
+    hint = (body.hint or "").strip()
+    ideas = getattr(story, "parameters", None) or []
+    if hint:
+        subject = hint
+        prompt_params = [{"category": "personaje", "value": hint}]
+    elif ideas:
+        subject = ", ".join(str(p.get("value", "")) for p in ideas)
+        prompt_params = ideas
+    else:
+        subject = (story.title or "").strip()
+        prompt_params = [{"category": "personaje", "value": subject}] if subject else []
     if busy:
         positive = negative = ""
-    elif subject:
-        positive, negative = await build_cover_prompt(
-            [{"category": "personaje", "value": subject}]
-        )
     else:
-        positive, negative = await build_cover_prompt([])
+        positive, negative = await build_cover_prompt(prompt_params)
     # Random seed (like the GPIO image button) so re-presses produce a
     # different image.
     seed = random.randint(0, 2**32 - 1)
