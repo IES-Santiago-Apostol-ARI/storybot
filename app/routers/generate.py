@@ -20,7 +20,7 @@ from app.services.cover_prompt_builder import build_translated as build_cover_pr
 from app.services.led_animator import Mode
 from app.services.led_effects import hex_to_rgb
 from app.services.printer_handler import save_last_cover
-from app.services.sentence_buffer import SentenceBuffer
+from app.services.sentence_buffer import SentenceBuffer, ends_sentence
 from app.services.swap_orchestrator import LlamaRelaunchError
 
 router = APIRouter()
@@ -403,28 +403,35 @@ async def generate_story(request: StoryGenerateRequest, fastapi_request: Request
                 break
 
         # Flush remaining buffer
+        # IMPROVEMENTS.md 3.2 / T13: on finish_reason == "length" the buffer
+        # tail may be a mid-word fragment, not a sentence — drop it from
+        # narration and from the saved text (a story ending one sentence
+        # early beats one that stops mid-word). With the T13 splitting a
+        # complete last sentence waits in the buffer (no trailing space), so
+        # check pending() BEFORE flush(): a tail that ends a sentence is
+        # narrated and saved like any other; only a tail that does not end a
+        # sentence — including a signs-only remainder like "¿", which
+        # flush() no longer returns — is dropped. All-fragment stories save
+        # nothing at all.
+        if truncated:
+            tail = buf.pending()
+            if tail and not ends_sentence(tail):
+                buf.flush()  # discard the tail — it is not a sentence
+                full_text = "".join(collected_text).rstrip()
+                if full_text.endswith(tail):
+                    full_text = full_text[: -len(tail)].rstrip()
+                collected_text[:] = [full_text] if full_text else []
+                print(
+                    json.dumps(
+                        {
+                            "event": "story_truncated",
+                            "story_id": story_id,
+                            "dropped_chars": len(tail),
+                        }
+                    ),
+                    file=sys.stderr,
+                )
         remaining = buf.flush()
-        # IMPROVEMENTS.md 3.2: on finish_reason == "length" the buffer tail is
-        # a mid-word fragment, not a sentence — drop it from narration and from
-        # the saved text (a story ending one sentence early beats one that
-        # stops mid-word). All-fragment stories save nothing at all.
-        if truncated and remaining:
-            fragment = remaining[0]
-            remaining = []
-            full_text = "".join(collected_text).rstrip()
-            if full_text.endswith(fragment):
-                full_text = full_text[: -len(fragment)].rstrip()
-            collected_text[:] = [full_text] if full_text else []
-            print(
-                json.dumps(
-                    {
-                        "event": "story_truncated",
-                        "story_id": story_id,
-                        "dropped_chars": len(fragment),
-                    }
-                ),
-                file=sys.stderr,
-            )
         for sentence in remaining:
             if tts_pipeline:
                 async for chunk in _synth_and_events(sentence):

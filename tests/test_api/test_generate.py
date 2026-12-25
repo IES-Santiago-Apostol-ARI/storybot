@@ -393,10 +393,14 @@ class TestGenerateStoryWithAudio:
         audio_events = [e for e in events if "audio_ready" in e]
         assert len(audio_events) == 2
 
-        # Check ordering: done must be last
+        # Check ordering: a sentence is voiced while text is still streaming;
+        # the last one waits for the flush, after the done sentinel (T13), but
+        # always before audio_complete, the kiosk's end-of-audio signal.
         done_indices = [i for i, e in enumerate(events) if e.get("done") is True]
         audio_indices = [i for i, e in enumerate(events) if "audio_ready" in e]
-        assert all(ai < done_indices[0] for ai in audio_indices)
+        complete = next(i for i, e in enumerate(events) if e.get("audio_complete"))
+        assert audio_indices[0] < done_indices[0]
+        assert all(ai < complete for ai in audio_indices)
 
     def test_audio_ready_event_shape(
         self, mock_story_generator, mock_tts_pipeline, tmp_path
@@ -694,6 +698,79 @@ class TestGenerateTruncatedStory:
         audio_events = [e for e in events if "audio_ready" in e]
         assert len(audio_events) == 1
         assert audio_events[0]["audio_ready"]["text"] == "Un final abierto"
+
+    def test_truncated_complete_last_sentence_is_narrated_and_saved(
+        self, mock_story_generator, mock_tts_pipeline, tmp_path, capsys
+    ):
+        """T13: with truncated, a pending tail that is a complete sentence
+        (ends_sentence) is narrated and saved like any other — no
+        story_truncated is logged."""
+        ctx, events = self._run(
+            mock_story_generator,
+            mock_tts_pipeline,
+            tmp_path,
+            [
+                {"text": "Uno. Dos termina bien.", "done": False},
+                {"text": None, "done": True, "truncated": True},
+            ],
+        )
+
+        audio_events = [e for e in events if "audio_ready" in e]
+        assert [e["audio_ready"]["text"] for e in audio_events] == [
+            "Uno.",
+            "Dos termina bien.",
+        ]
+
+        saved = list(ctx.dir.glob("*/story.json"))
+        assert len(saved) == 1
+        data = json.loads(saved[0].read_text())
+        assert data["text"] == "Uno. Dos termina bien."
+        assert len(data["segments"]) == 2
+
+        stderr = capsys.readouterr().err
+        events_log = [
+            json.loads(line)
+            for line in stderr.strip().split("\n")
+            if line.strip().startswith("{")
+        ]
+        assert not [e for e in events_log if e.get("event") == "story_truncated"]
+
+    def test_truncated_signs_only_tail_dropped(
+        self, mock_story_generator, mock_tts_pipeline, tmp_path, capsys
+    ):
+        """T13: a tail of only signs (¿) is dropped like a mid-word
+        fragment: not narrated, removed from the saved text, and
+        story_truncated is logged with dropped_chars."""
+        ctx, events = self._run(
+            mock_story_generator,
+            mock_tts_pipeline,
+            tmp_path,
+            [
+                {"text": "Uno. ¿", "done": False},
+                {"text": None, "done": True, "truncated": True},
+            ],
+        )
+
+        audio_events = [e for e in events if "audio_ready" in e]
+        assert [e["audio_ready"]["text"] for e in audio_events] == ["Uno."]
+
+        saved = list(ctx.dir.glob("*/story.json"))
+        assert len(saved) == 1
+        data = json.loads(saved[0].read_text())
+        assert data["text"] == "Uno."
+        assert len(data["segments"]) == 1
+
+        stderr = capsys.readouterr().err
+        events_log = [
+            json.loads(line)
+            for line in stderr.strip().split("\n")
+            if line.strip().startswith("{")
+        ]
+        truncated_events = [
+            e for e in events_log if e.get("event") == "story_truncated"
+        ]
+        assert len(truncated_events) == 1
+        assert truncated_events[0]["dropped_chars"] == 1
 
 
 class TestPhase13Deployment:
