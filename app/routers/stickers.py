@@ -29,6 +29,12 @@ router = APIRouter(prefix="/api/stories", tags=["stickers"])
 
 GENERATED_DIR = Path("content/generated")
 
+# Shown to the panel when the robot is mid-story or mid-swap: the sticker is
+# rejected instead of stopping llama-server. The panel displays `reason` as-is.
+BUSY_REASON = (
+    "El robot está creando un cuento o un dibujo. Inténtalo en un par de minutos."
+)
+
 _UUID_RE = re.compile(
     r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
 )
@@ -131,8 +137,13 @@ async def generate_sticker(
             detail=f"story '{story_id}' not found",
         )
 
+    # Check busy BEFORE building the prompt: the translation uses the same
+    # llama-server, so a busy robot must not even start the translation.
+    busy = orchestrator.is_busy()
     subject = (body.hint or story.title or "").strip()
-    if subject:
+    if busy:
+        positive = negative = ""
+    elif subject:
         positive, negative = await build_cover_prompt(
             [{"category": "personaje", "value": subject}]
         )
@@ -148,6 +159,21 @@ async def generate_sticker(
         yield _sticker_event(
             "sticker_started", {"story_id": story_id, "subject": subject}
         )
+        # The robot may have become busy while the prompt was being translated
+        # (or even before): never stop llama-server mid-story or mid-swap.
+        if busy or orchestrator.is_busy():
+            print(
+                json.dumps(
+                    {
+                        "event": "sticker_failed",
+                        "story_id": story_id,
+                        "reason": "busy",
+                    }
+                ),
+                file=sys.stderr,
+            )
+            yield _sticker_event("sticker_failed", {"reason": BUSY_REASON})
+            return
         try:
             preview_path, print_path, gen_seconds = (
                 await orchestrator.generate_cover_for_story(

@@ -36,6 +36,7 @@ def mock_orchestrator():
         Path("/tmp/cover-print.png"),
         12.3,
     )
+    orch.is_busy.return_value = False
     app.state.swap_orchestrator = orch
     yield orch
     delattr(app.state, "swap_orchestrator")
@@ -251,3 +252,41 @@ class TestPostSticker:
         mock_story_manager.attach_cover.assert_not_called()
         story = mock_story_manager.get_story.return_value
         assert story.cover_image == "cover-orig.png"
+
+    # --- T08: a busy robot rejects the sticker instead of stopping llama ---
+
+    def test_busy_on_arrival_rejected(
+        self, mock_story_manager, mock_orchestrator, ai_enabled, monkeypatch
+    ):
+        """(*) Occupied on arrival: sticker_started + sticker_failed with
+        BUSY_REASON; neither build_cover_prompt nor generate_cover_for_story
+        is called."""
+        from app.routers import stickers
+
+        mock_orchestrator.is_busy.return_value = True
+        prompt_mock = AsyncMock()
+        monkeypatch.setattr(stickers, "build_cover_prompt", prompt_mock)
+        client = TestClient(app)
+        resp = client.post(f"/api/stories/{STORY_ID}/sticker", json={})
+        assert resp.status_code == 200
+        names = [next(iter(e)) for e in _events(resp.text)]
+        assert "sticker_started" in names
+        assert "sticker_failed" in names
+        assert _failed_reason(resp.text) == stickers.BUSY_REASON
+        prompt_mock.assert_not_awaited()
+        mock_orchestrator.generate_cover_for_story.assert_not_awaited()
+
+    def test_busy_during_translation_rejected(
+        self, mock_story_manager, mock_orchestrator, ai_enabled
+    ):
+        """(*) Becomes busy while the prompt is being translated: same event and
+        generate_cover_for_story is never called."""
+        from app.routers import stickers
+
+        # first is_busy (before translation) False, second (in stream) True
+        mock_orchestrator.is_busy.side_effect = [False, True]
+        client = TestClient(app)
+        resp = client.post(f"/api/stories/{STORY_ID}/sticker", json={})
+        assert resp.status_code == 200
+        assert _failed_reason(resp.text) == stickers.BUSY_REASON
+        mock_orchestrator.generate_cover_for_story.assert_not_awaited()

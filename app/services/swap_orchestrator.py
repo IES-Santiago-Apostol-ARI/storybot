@@ -119,10 +119,29 @@ class SwapOrchestrator:
 
     def __init__(self) -> None:
         self._lock = asyncio.Lock()
+        # Counter of stories currently being written. A story reserves llama
+        # from the moment ensure_llama_running() returns until its own cover
+        # swap starts (or the stream ends without a cover), so no cover or
+        # sticker swap can stop llama-server mid-writing. A COUNTER, not the
+        # lock: two concurrent stories must not block each other.
+        self._stories_writing: int = 0
         # Strong references to in-flight cover tasks. Without them the event
         # loop could garbage-collect a task nobody awaits (the caller may have
         # disconnected), silently dropping the swap mid-cycle.
         self._cover_tasks: set[asyncio.Task] = set()
+
+    def story_writing_started(self) -> None:
+        """Reserve llama for a story that is about to start writing."""
+        self._stories_writing += 1
+
+    def story_writing_finished(self) -> None:
+        """Release a story's llama reservation. Never goes below zero."""
+        if self._stories_writing > 0:
+            self._stories_writing -= 1
+
+    def is_busy(self) -> bool:
+        """True when a swap is running or a story is being written."""
+        return self._lock.locked() or self._stories_writing > 0
 
     async def ensure_llama_running(self) -> bool:
         """Bring llama-server back up if a prior swap (or crash) left it dead.
@@ -160,7 +179,7 @@ class SwapOrchestrator:
         Returns (preview_path, print_path, gen_seconds) on success,
         (None, None, None) on failure or busy-lock.
         """
-        if self._lock.locked():
+        if self.is_busy():
             print(
                 json.dumps({"event": "cover_dropped_busy", "story_id": story_id}),
                 file=sys.stderr,
@@ -171,6 +190,16 @@ class SwapOrchestrator:
         # cannot both enqueue a swap: the loser sees the lock held above and
         # drops on busy.
         await self._lock.acquire()
+        # Re-check the counter: the await above may have waited behind a
+        # story's ensure_llama_running that has since started writing. If a
+        # story is writing now, drop instead of stopping llama mid-story.
+        if self._stories_writing > 0:
+            self._lock.release()
+            print(
+                json.dumps({"event": "cover_dropped_busy", "story_id": story_id}),
+                file=sys.stderr,
+            )
+            return (None, None, None)
         try:
             task = asyncio.create_task(
                 self._cover_task(story_id, positive, negative, seed)

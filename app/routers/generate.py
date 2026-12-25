@@ -90,7 +90,9 @@ def _discard_unsaved(story_id: str) -> None:
 _cover_tasks: set[asyncio.Task] = set()
 
 
-async def _make_cover(story_id, params, orchestrator, story_manager, audio=None):
+async def _make_cover(
+    story_id, params, orchestrator, story_manager, audio=None, release_llama=None
+):
     """Draw the cover for *params* and make it the image button's last-cover.
 
     Attaches it to the saved story when *story_manager* is given (None when the
@@ -104,6 +106,11 @@ async def _make_cover(story_id, params, orchestrator, story_manager, audio=None)
     # twice. It used to be crc32(story_id), which made a regeneration
     # of the same story pixel-identical.
     seed = random.randint(0, 2**32 - 1)
+    # The story's llama reservation is released right before the swap: the
+    # prompt translation above is done, and with no await between here and
+    # the call no sticker can slip in between.
+    if release_llama is not None:
+        release_llama()
     # The orchestrator bounds the SD worker internally (WORKER_TIMEOUT_S) and
     # always restarts llama in a finally, so it must NOT be wrapped in an
     # external asyncio.wait_for — that cancelled the swap mid-cycle and left
@@ -153,25 +160,45 @@ def _cover_task_done(task: asyncio.Task) -> None:
         )
 
 
-async def _cover_job(story_id, params, orchestrator, story_manager, audio, discard):
+async def _cover_job(
+    story_id, params, orchestrator, story_manager, audio, discard, release_llama=None
+):
     """Run the cover job; when *discard* is set, drop the unsaved story's
     folder once the job is over — whatever the outcome (success, failure,
     discard or cancellation)."""
     try:
-        return await _make_cover(story_id, params, orchestrator, story_manager, audio)
+        return await _make_cover(
+            story_id, params, orchestrator, story_manager, audio, release_llama
+        )
     finally:
         if discard:
             _discard_unsaved(story_id)
 
 
 def _start_cover(
-    story_id, params, orchestrator, story_manager, audio=None, discard=False
+    story_id,
+    params,
+    orchestrator,
+    story_manager,
+    audio=None,
+    discard=False,
+    release_llama=None,
 ) -> asyncio.Task:
     task = asyncio.create_task(
-        _cover_job(story_id, params, orchestrator, story_manager, audio, discard)
+        _cover_job(
+            story_id, params, orchestrator, story_manager, audio, discard, release_llama
+        )
     )
     _cover_tasks.add(task)
     task.add_done_callback(_cover_task_done)
+    if release_llama is not None:
+
+        def _release_on_done(_t: asyncio.Task) -> None:
+            # Covers a translation failure and a task cancelled before its
+            # first step: the reservation must not outlive the cover job.
+            release_llama()
+
+        task.add_done_callback(_release_on_done)
     return task
 
 
@@ -213,7 +240,23 @@ async def generate_story(request: StoryGenerateRequest, fastapi_request: Request
     # per settings.tts_speaker) once and hold it for every segment.
     story_speaker = tts_pipeline.pick_speaker() if tts_pipeline else None
     # Shared with stream(): an interrupted stream starts the cover itself.
-    progress = {"cover_started": False, "story_saved": False}
+    progress = {
+        "cover_started": False,
+        "story_saved": False,
+        "llama_reserved": False,
+    }
+
+    def release_llama() -> None:
+        """Release this story's llama reservation exactly once.
+
+        The first call decrements the orchestrator's writing counter; later
+        calls are no-ops. Deliberately synchronous: the stream's finally runs
+        under cancellation, where any await would be re-cancelled.
+        """
+        if progress["llama_reserved"]:
+            progress["llama_reserved"] = False
+            if orchestrator is not None:
+                orchestrator.story_writing_finished()
 
     async def _stream_body():
         buf = SentenceBuffer()
@@ -302,6 +345,11 @@ async def generate_story(request: StoryGenerateRequest, fastapi_request: Request
         # failing, so THINKING is already on screen/LEDs. None-guarded — T-33-11.
         if orchestrator is not None:
             await orchestrator.ensure_llama_running()
+            # Reserve llama for the whole story: no cover or sticker swap may
+            # stop llama-server mid-writing. No await between the wait and the
+            # reservation — a cancelled wait must not count.
+            orchestrator.story_writing_started()
+            progress["llama_reserved"] = True
 
         async for event in story_generator.generate_story(params):
             data = json.dumps(event, ensure_ascii=False)
@@ -428,7 +476,12 @@ async def generate_story(request: StoryGenerateRequest, fastapi_request: Request
             progress["cover_started"] = True
             try:
                 cover_task = _start_cover(
-                    story_id, params, orchestrator, story_manager, audio
+                    story_id,
+                    params,
+                    orchestrator,
+                    story_manager,
+                    audio,
+                    release_llama=release_llama,
                 )
                 # shield: a client disconnect cancels this wait, not the job —
                 # the cover still lands as last-cover for the image button.
@@ -507,25 +560,38 @@ async def generate_story(request: StoryGenerateRequest, fastapi_request: Request
             finished = True
             yield f"data: {json.dumps({'error': type(e).__name__, 'done': True})}\n\n"
         finally:
-            await inner.aclose()
-            if not finished and not progress["cover_started"] and orchestrator:
-                # Interrupted (kiosk aborted the request) before the cover
-                # step: the cover depends only on the cards, so still draw it
-                # in the background — the image button prints it without the
-                # child having to listen to the whole story. An unsaved
-                # story's folder is discarded once the cover work is done.
-                progress["cover_started"] = True
-                _start_cover(
-                    story_id,
-                    params,
-                    orchestrator,
-                    story_manager if progress["story_saved"] else None,
-                    audio,
-                    discard=not progress["story_saved"],
-                )
-            elif not progress["story_saved"] and not progress["cover_started"]:
-                # No cover coming (terminal error, unexpected exception, no
-                # orchestrator): drop the unsaved story's folder right away.
-                _discard_unsaved(story_id)
+            try:
+                await inner.aclose()
+            finally:
+                if not finished and not progress["cover_started"] and orchestrator:
+                    # Interrupted (kiosk aborted the request) before the cover
+                    # step: the cover depends only on the cards, so still draw
+                    # it in the background — the image button prints it without
+                    # the child having to listen to the whole story. An unsaved
+                    # story's folder is discarded once the cover work is done.
+                    # The cover job holds the llama reservation until its swap
+                    # starts, so no sticker can cut in front of it.
+                    progress["cover_started"] = True
+                    _start_cover(
+                        story_id,
+                        params,
+                        orchestrator,
+                        story_manager if progress["story_saved"] else None,
+                        audio,
+                        discard=not progress["story_saved"],
+                        release_llama=release_llama,
+                    )
+                else:
+                    # No cover task is holding the reservation (terminal error,
+                    # unexpected exception, no orchestrator/manager/text, or
+                    # the cover already released it): release it here —
+                    # otherwise the robot would never draw again until a
+                    # reboot. When a cover task IS running it owns the
+                    # reservation and releases it itself. Everything below is
+                    # synchronous: this finally may run under cancellation.
+                    if not progress["cover_started"]:
+                        release_llama()
+                    if not progress["story_saved"] and not progress["cover_started"]:
+                        _discard_unsaved(story_id)
 
     return StreamingResponse(stream(), media_type="text/event-stream")
