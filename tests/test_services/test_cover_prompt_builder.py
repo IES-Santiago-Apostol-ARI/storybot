@@ -1,7 +1,7 @@
 """Tests for cover_prompt_builder — AC-1."""
 
 from random import Random
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from app.services.cover_prompt_builder import (
     COMPOSITION_VARIANTS,
@@ -325,3 +325,49 @@ class TestVariability:
         assert STYLE_HEAD in positive
         assert STYLE_TAIL in positive
         assert negative == NEGATIVE_PROMPT
+
+
+class TestTokenCountingWithoutTokenizer:
+    """T20a: without transformers, word counting underestimates CLIP tokens
+    (33 words vs 47 real tokens for STYLE_PREAMBLE), so prompts could exceed
+    the 75-token budget and CLIP would cut the end. The fallback counts
+    words and punctuation marks instead."""
+
+    def test_preamble_counts_48_without_tokenizer(self):
+        from app.services.cover_prompt_builder import _count_tokens
+
+        with patch(
+            "app.services.cover_prompt_builder._get_tokenizer", return_value=None
+        ):
+            assert _count_tokens(STYLE_PREAMBLE) == 48
+
+    def test_rich_spanish_prompt_stays_within_budget(self):
+        from app.services.cover_prompt_builder import _count_tokens
+
+        params = _params(
+            ("personaje", "dragón"),
+            ("personaje", "princesa"),
+            ("personaje", "caballero"),
+            ("lugar", "castillo encantado"),
+            ("objeto", "espada mágica"),
+            ("emoción", "contento"),
+        )
+        with patch(
+            "app.services.cover_prompt_builder._get_tokenizer", return_value=None
+        ):
+            positive, _ = build(params, rng=Random(0))
+            assert _count_tokens(positive) <= MAX_CLIP_TOKENS
+            # The reduction ladder drops extras but never the first character.
+            assert "dragon" in positive
+
+    def test_tokenizer_is_used_when_available(self):
+        from app.services.cover_prompt_builder import _count_tokens
+
+        fake_tokenizer = MagicMock()
+        fake_tokenizer.encode.return_value = [1, 2, 3, 4]  # len(ids) - 2 == 2
+        with patch(
+            "app.services.cover_prompt_builder._get_tokenizer",
+            return_value=fake_tokenizer,
+        ):
+            assert _count_tokens("cualquier texto") == 2
+        fake_tokenizer.encode.assert_called_once()

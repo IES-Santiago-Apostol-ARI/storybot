@@ -550,3 +550,91 @@ class TestConcurrentReads:
         assert len(results) == 8
         assert all(len(r) == 1 and r[0].id == "s1" for r in results)
         assert len(_damaged_files(sm)) == 1
+
+
+class TestIncompleteStory:
+    """T20a: a story missing a required field (or with a bad type) must not
+    break the library: it is skipped on reads, warned once per instance, and
+    the index file is never modified."""
+
+    def _index_with_bad_story(self, bad_story: dict) -> dict:
+        idx = _valid_index()
+        idx["stories"]["bad"] = bad_story
+        idx["nfc_to_story"]["BB"] = "bad"
+        idx["cards"]["BB"] = {"uid": "BB", "type": "story", "story_id": "bad"}
+        return idx
+
+    def _bad_story_no_title(self) -> dict:
+        return {
+            "id": "bad",
+            "emoji": "📚",
+            "led_color": "#FF5733",
+            "audio_file": "a.wav",
+            "created_at": "2026-01-01T00:00:00+00:00",
+        }
+
+    def _incomplete_events(self, capsys) -> list[dict]:
+        err = capsys.readouterr().err
+        return [
+            json.loads(line)
+            for line in err.splitlines()
+            if line.strip() and json.loads(line).get("event") == "story_incomplete"
+        ]
+
+    def test_incomplete_story_skipped_and_warned_once(self, sm, capsys):
+        idx = self._index_with_bad_story(self._bad_story_no_title())
+        sm.INDEX_FILE.write_text(json.dumps(idx))
+        before = sm.INDEX_FILE.read_text()
+
+        # Reads: only the good story; the bad one yields None.
+        assert [s.id for s in sm.list_stories()] == ["s1"]
+        assert sm.get_story("bad") is None
+        assert sm.get_story_by_nfc("BB") is None
+
+        # The index file is untouched: the story stays in it.
+        assert sm.INDEX_FILE.read_text() == before
+        assert "bad" in json.loads(sm.INDEX_FILE.read_text())["stories"]
+
+        # A second read warns again? No: one warning per story and instance.
+        sm.list_stories()
+        sm.get_story("bad")
+        events = self._incomplete_events(capsys)
+        assert len(events) == 1
+        assert events[0]["story_id"] == "bad"
+        assert events[0]["fields"] == ["title"]
+        # Field NAMES only, never values.
+        assert "#FF5733" not in json.dumps(events[0])
+
+    def test_incomplete_story_bad_type_skipped(self, sm, capsys):
+        bad = self._bad_story_no_title()
+        bad["title"] = 123  # wrong type
+        sm.INDEX_FILE.write_text(json.dumps(self._index_with_bad_story(bad)))
+
+        assert [s.id for s in sm.list_stories()] == ["s1"]
+        assert sm.get_story("bad") is None
+        events = self._incomplete_events(capsys)
+        assert len(events) == 1
+        assert events[0]["fields"] == ["title"]
+
+    def test_api_lists_only_good_story(self, sm):
+        from app.dependencies import get_story_manager
+        from app.main import app
+
+        sm.INDEX_FILE.write_text(
+            json.dumps(self._index_with_bad_story(self._bad_story_no_title()))
+        )
+
+        async def override_get_story_manager():
+            return sm
+
+        app.dependency_overrides[get_story_manager] = override_get_story_manager
+        try:
+            client = TestClient(app)
+            resp = client.get("/api/stories")
+        finally:
+            app.dependency_overrides = {}
+
+        assert resp.status_code == 200
+        body = resp.json()
+        assert [s["id"] for s in body["stories"]] == ["s1"]
+        assert body["total"] == 1

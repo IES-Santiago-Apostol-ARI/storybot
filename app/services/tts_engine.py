@@ -38,6 +38,23 @@ class TTSEngine(HardwareService):
         """Check if model is loaded in memory."""
         return self._model_loaded
 
+    @property
+    def sample_rate(self) -> int | None:
+        """Sample rate of the loaded voice config, or None.
+
+        None when no model is loaded, there is no config, or the value is
+        not a positive integer (``bool`` does not count).
+        """
+        if not self._model_loaded or not isinstance(self._config, dict):
+            return None
+        audio = self._config.get("audio")
+        if not isinstance(audio, dict):
+            return None
+        rate = audio.get("sample_rate")
+        if isinstance(rate, bool) or not isinstance(rate, int) or rate <= 0:
+            return None
+        return rate
+
     async def load_model(self, model_name: str = "es_ES-sharvard-medium") -> bool:
         """Load Piper voice model into memory.
 

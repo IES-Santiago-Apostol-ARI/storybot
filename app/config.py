@@ -83,7 +83,6 @@ class Settings(BaseModel):
     whisper_bin: str = "whisper-cli"  # bare name resolves via PATH
     whisper_model: str = "models/whisper/ggml-small.bin"
     nfc_reader_device: str = "usb:072f:2200"
-    printer_model: str = "QL-800"
     # Brother QL-820NWB over Bluetooth Classic SPP (paired via bluetoothctl).
     printer_bt_address: str = "04:68:74:2F:17:5C"
     printer_bt_channel: int = 1

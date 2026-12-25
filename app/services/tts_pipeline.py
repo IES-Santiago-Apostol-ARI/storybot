@@ -4,14 +4,19 @@ import asyncio
 import wave
 from pathlib import Path
 
+# Fallback sample rate when the synthesizer does not report a valid one.
+DEFAULT_SAMPLE_RATE = 22050
+
 
 class TTSPipeline:
     """Orchestrates sentence → synthesizer → WAV file persistence.
 
     The synthesizer is duck-typed: any object with ``synthesize(text) -> bytes``
-    returning raw PCM int16 data at 22050Hz mono. Multi-speaker synthesizers
+    returning raw mono PCM int16 data. Multi-speaker synthesizers
     may additionally accept ``synthesize(text, speaker_id)`` and expose
-    ``pick_speaker() -> int | None`` (see TTSEngine).
+    ``pick_speaker() -> int | None`` (see TTSEngine). A synthesizer may also
+    expose ``sample_rate -> int``: the WAV segments are written at that rate,
+    falling back to :data:`DEFAULT_SAMPLE_RATE` otherwise.
     """
 
     def __init__(self, synthesizer) -> None:
@@ -30,6 +35,12 @@ class TTSPipeline:
         filename = f"{index:03d}.wav"
         wav_path = audio_dir / filename
 
+        # Use the voice's sample rate when the synthesizer reports a valid
+        # one; doubles and MagicMocks in tests fall back to the default.
+        rate = getattr(self._synth, "sample_rate", None)
+        if isinstance(rate, bool) or not isinstance(rate, int) or rate <= 0:
+            rate = DEFAULT_SAMPLE_RATE
+
         try:
             # Only forward speaker_id when set so plain synthesize(text)
             # synthesizers keep working.
@@ -44,7 +55,7 @@ class TTSPipeline:
             with wave.open(str(tmp_path), "wb") as wf:
                 wf.setnchannels(1)
                 wf.setsampwidth(2)
-                wf.setframerate(22050)
+                wf.setframerate(rate)
                 wf.writeframes(pcm_bytes)
             tmp_path.rename(wav_path)
         except Exception as exc:

@@ -340,3 +340,32 @@ class TestSpeakerAndRate:
 
     def test_pick_speaker_unloaded_returns_none(self, tts_engine):
         assert tts_engine.pick_speaker() is None
+
+
+class TestSampleRate:
+    """T20a: sample_rate reads the voice config's audio.sample_rate; None
+    when no model is loaded, no config, or the value is not a positive int."""
+
+    def test_none_when_no_model_loaded(self, tts_engine):
+        assert tts_engine.sample_rate is None
+
+    def test_none_when_no_config(self, tts_engine):
+        tts_engine._model_loaded = True
+        tts_engine._config = None
+        assert tts_engine.sample_rate is None
+
+    def test_reads_audio_sample_rate(self, tts_engine):
+        tts_engine._model_loaded = True
+        tts_engine._config = {"audio": {"sample_rate": 22050}}
+        assert tts_engine.sample_rate == 22050
+
+    @pytest.mark.parametrize("bad", [None, 0, -1, True, "x", 22050.5])
+    def test_invalid_values_return_none(self, tts_engine, bad):
+        tts_engine._model_loaded = True
+        tts_engine._config = {"audio": {"sample_rate": bad}}
+        assert tts_engine.sample_rate is None
+
+    def test_missing_audio_section_returns_none(self, tts_engine):
+        tts_engine._model_loaded = True
+        tts_engine._config = {}
+        assert tts_engine.sample_rate is None

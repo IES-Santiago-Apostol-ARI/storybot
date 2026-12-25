@@ -10,6 +10,8 @@ import wave
 from datetime import datetime, timezone
 from pathlib import Path
 
+from pydantic import ValidationError
+
 from app.models.story import Story
 from app.services.atomic_io import write_json_atomic
 
@@ -71,6 +73,40 @@ class StoryManager:
     def __init__(self) -> None:
         """Initialize StoryManager."""
         self._lock = threading.RLock()
+        # Stories already warned about as incomplete: one warning per story
+        # and instance, not one per read.
+        self._warned_incomplete: set[str] = set()
+
+    def _build_story(self, story_id: str, story_data: dict) -> Story | None:
+        """Build a Story from index data; None if pydantic rejects it.
+
+        An incomplete story (missing required field, wrong type) must not
+        break reads: it is skipped and warned about once per story and
+        instance. Only field NAMES are logged, never values. The index is
+        never modified: the story stays in the file.
+        """
+        try:
+            return Story(**story_data)
+        except (ValidationError, TypeError) as exc:
+            if story_id not in self._warned_incomplete:
+                self._warned_incomplete.add(story_id)
+                if isinstance(exc, ValidationError):
+                    fields = sorted(
+                        {str(err["loc"][0]) for err in exc.errors() if err.get("loc")}
+                    )
+                else:
+                    fields = []
+                print(
+                    json.dumps(
+                        {
+                            "event": "story_incomplete",
+                            "story_id": story_id,
+                            "fields": fields,
+                        }
+                    ),
+                    file=sys.stderr,
+                )
+            return None
 
     def _backup_file(self) -> Path:
         """Path of the index backup copy.
@@ -402,7 +438,12 @@ class StoryManager:
         """
         with self._lock:
             index = self._load_index()
-            return [Story(**story_data) for story_data in index["stories"].values()]
+            stories = []
+            for story_id, story_data in index["stories"].items():
+                story = self._build_story(story_id, story_data)
+                if story is not None:
+                    stories.append(story)
+            return stories
 
     def get_story(self, story_id: str) -> Story | None:
         """Get a single story by ID.
@@ -417,7 +458,7 @@ class StoryManager:
             index = self._load_index()
             story_data = index["stories"].get(story_id)
             if story_data:
-                return Story(**story_data)
+                return self._build_story(story_id, story_data)
             return None
 
     def delete_story(self, story_id: str) -> bool:
@@ -487,7 +528,7 @@ class StoryManager:
             index = self._load_index()
             story_id = index["nfc_to_story"].get(nfc_uid)
             if story_id and story_id in index["stories"]:
-                return Story(**index["stories"][story_id])
+                return self._build_story(story_id, index["stories"][story_id])
             return None
 
     def update_story(

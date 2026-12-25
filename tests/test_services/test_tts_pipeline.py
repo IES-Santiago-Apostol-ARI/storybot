@@ -2,6 +2,7 @@
 
 import struct
 import wave
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -174,3 +175,38 @@ class TestSpeakerForwarding:
 
     def test_pick_speaker_none_when_synth_lacks_support(self):
         assert TTSPipeline(FakeSynthesizer()).pick_speaker() is None
+
+
+class TestSampleRate:
+    """T20a: WAV segments must use the voice's sample rate, not a fixed
+    22050. Invalid or missing values fall back to 22050."""
+
+    @pytest.mark.asyncio
+    async def test_uses_synth_sample_rate(self, tmp_path):
+        class Synth16k(FakeSynthesizer):
+            sample_rate = 16000
+
+        p = TTSPipeline(Synth16k())
+        meta = await p.synthesize_segment("Hola.", tmp_path, index=0)
+        assert meta["audio"]
+        with wave.open(str(tmp_path / "audio" / "000.wav"), "rb") as wf:
+            assert wf.getframerate() == 16000
+
+    @pytest.mark.asyncio
+    async def test_missing_sample_rate_attribute_falls_back(self, tmp_path):
+        # FakeSynthesizer has no sample_rate attribute at all.
+        p = TTSPipeline(FakeSynthesizer())
+        await p.synthesize_segment("Hola.", tmp_path, index=0)
+        with wave.open(str(tmp_path / "audio" / "000.wav"), "rb") as wf:
+            assert wf.getframerate() == 22050
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("bad_rate", [0, -1, True, "x", MagicMock()])
+    async def test_invalid_sample_rate_falls_back(self, tmp_path, bad_rate):
+        class BadSynth(FakeSynthesizer):
+            sample_rate = bad_rate
+
+        p = TTSPipeline(BadSynth())
+        await p.synthesize_segment("Hola.", tmp_path, index=0)
+        with wave.open(str(tmp_path / "audio" / "000.wav"), "rb") as wf:
+            assert wf.getframerate() == 22050

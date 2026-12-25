@@ -1253,3 +1253,30 @@ class TestNonBlockingEventLoop:
                 )
         finally:
             stories_router.create_story = original_create
+
+
+class TestCreateStoryFailureCleanup:
+    """T20a: any failure while creating a story (not only HTTPException)
+    must remove the half-populated folder, and the exception is re-raised
+    unchanged (a damaged index stays a 503)."""
+
+    def test_index_error_returns_503_and_leaves_no_folder(
+        self, client: TestClient, temp_story_manager, monkeypatch
+    ):
+        from app.services.story_manager import StoryIndexError
+
+        story_manager, stories_dir = temp_story_manager
+
+        def boom(*args, **kwargs):
+            raise StoryIndexError("damaged index")
+
+        monkeypatch.setattr(story_manager, "create_story", boom)
+
+        files = {"audio": ("audio.mp3", BytesIO(b"fake audio"), "audio/mpeg")}
+        data = {"title": "T", "emoji": "📚", "led_color": "#FF5733"}
+
+        response = client.post("/api/stories", files=files, data=data)
+
+        assert response.status_code == 503
+        leftovers = [d for d in stories_dir.iterdir() if d.name != "stories.json"]
+        assert leftovers == [], "Half-populated story folder left behind"

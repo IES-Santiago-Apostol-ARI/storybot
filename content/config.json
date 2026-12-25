@@ -1,6 +1,5 @@
 {
   "audio_volume": 1.0,
   "tts_voice": "es_ES-sharvard-medium",
-  "nfc_reader_device": "usb:072f:2200",
-  "printer_model": "QL-800"
+  "nfc_reader_device": "usb:072f:2200"
 }

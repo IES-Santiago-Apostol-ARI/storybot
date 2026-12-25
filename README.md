@@ -7,7 +7,7 @@
 - **Cuentos narrados**: Toca una tarjeta NFC y el robot reproduce el cuento en audio
 - **Cuentos interactivos**: Los niños eligen el camino de la historia
 - **Cuentos inventados por IA**: Generación automática de cuentos con modelos locales
-- **Impresión de pegatinas**: Imprime dibujos para colorear en Brother QL-800
+- **Impresión de pegatinas**: Imprime dibujos para colorear en Brother QL-820NWB (Bluetooth)
 - **Panel de administración**: Gestión de contenidos desde móvil (WiFi local)
 
 ## Hardware Requerido
@@ -19,7 +19,7 @@
 | Lector NFC USB ACR122U | Lectura de tarjetas NFC |
 | Tarjetas NFC NTAG213 | Identificación de cuentos |
 | Pantalla táctil 7" HDMI | Interfaz para niños |
-| Impresora Brother QL-800 | Impresión de pegatinas |
+| Impresora Brother QL-820NWB (Bluetooth) | Impresión de pegatinas |
 | Router TP-Link TL-WR802N | Red WiFi local para docentes |
 | Tira LED RGB | Iluminación ambiental |
 
@@ -377,6 +377,9 @@ En cualquiera de los dos modos, el script:
 - Despliega la regla polkit para gestión WiFi
 - Imprime instrucciones para configurar el AP WiFi TP-Link
 
+Los cambios en `deploy/` (nginx, systemd, ...) no se aplican al actualizar el
+código: hay que volver a ejecutar `sudo bash deploy/install.sh`.
+
 > **Nota NFC:** El lector ACR122U usa la pila PC/SC estándar vía `pyscard` + `pcscd`. No se usa `nfcpy` (la propia documentación de nfcpy desaconseja el ACR122U por sus limitaciones de acceso directo al PN532).
 
 > **Nota permisos NFC (polkit):** En sistemas Ubuntu recientes, `pcscd` usa polkit para controlar el acceso. Si al ejecutar como usuario normal obtienes el error `EstablishContextException: Access denied (0x8010006A)`, necesitas crear una regla polkit:
@@ -575,7 +578,7 @@ storybot/
 │   │   ├── model_manager.py # Carga de modelos — *planificado*
 │   │   ├── story_generator.py # Generación IA — *planificado*
 │   │   ├── image_generator.py # Stable Diffusion — *planificado*
-│   │   ├── printer_handler.py # Brother QL-800 — *planificado*
+│   │   ├── printer_handler.py # Brother QL-820NWB — *planificado*
 │   │   └── content_manager.py  # Gestión multimedia — *planificado*
 │   └── models/              # Esquemas Pydantic
 │       ├── story.py         # Story, StoryCreate, StoryList, NFCAssignRequest

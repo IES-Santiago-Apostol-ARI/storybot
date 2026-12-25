@@ -250,8 +250,9 @@ def create_story(
             audio_file=f"audio{audio_ext}",
             cover_image=cover_filename,
         )
-    except HTTPException:
-        # e.g. a 413 from _save_upload: drop the half-populated directory.
+    except Exception:
+        # Any failure (413, disk error, StoryIndexError on a damaged index,
+        # ...): drop the half-populated directory and re-raise unchanged.
         shutil.rmtree(story_dir, ignore_errors=True)
         raise
 

@@ -1,6 +1,7 @@
 """Cover prompt builder — CLIP-budget-safe prompts from session parameters."""
 
 import random
+import re
 import unicodedata
 from pathlib import Path
 
@@ -80,7 +81,11 @@ def _count_tokens(text: str) -> int:
     if tokenizer is not None:
         ids = tokenizer.encode(text, truncation=False)
         return len(ids) - 2
-    return len(text.split())
+    # No tokenizer: count words AND punctuation. CLIP splits on whitespace
+    # but every punctuation mark also costs one token, so plain word
+    # counting underestimates (33 words vs 47 real tokens for the preamble)
+    # and prompts could pass the 75-token budget, with CLIP cutting the end.
+    return len(re.findall(r"\w+|[^\w\s]", text))
 
 
 def _normalize_category(value: str) -> str:
