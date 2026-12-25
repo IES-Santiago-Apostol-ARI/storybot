@@ -16,6 +16,8 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from app.services.story_manager import StoryManager
 
+from app.services.story_manager import StoryIndexError
+
 MAX_AGE_SECONDS: int = 7 * 86400
 
 # The only filenames a cover-only dir may contain (written by the GPIO image
@@ -37,10 +39,15 @@ def _newest_mtime(entry: Path) -> float | None:
 
 
 def _indexed_story_ids(story_manager: StoryManager) -> set[str]:
-    """Story ids in the curated index, or an empty set if it can't be read."""
+    """Story ids in the curated index, or an empty set if it can't be read.
+
+    A damaged index (StoryIndexError) yields the empty set too: neither sweep
+    may delete folders that depend on the index when the index is unreadable
+    (the empty set already has that behaviour).
+    """
     try:
         return set(story_manager._load_index().get("stories", {}))
-    except (OSError, ValueError):
+    except (OSError, ValueError, StoryIndexError):
         return set()
 
 

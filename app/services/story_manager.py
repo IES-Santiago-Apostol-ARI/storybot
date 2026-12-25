@@ -18,6 +18,21 @@ _UUID_RE = re.compile(
 )
 
 
+class StoryIndexError(RuntimeError):
+    """Raised when the story index is damaged and cannot be read.
+
+    Deliberately NOT a ValueError: cards.py converts ValueError into a 409,
+    while a damaged library is a server-side condition (503) that must not
+    look like a client conflict.
+    """
+
+
+_STORY_INDEX_ERROR_MESSAGE = (
+    "La biblioteca de cuentos está dañada y no se puede leer. "
+    "No se ha cambiado nada. Avisa a quien mantiene el robot."
+)
+
+
 class CardConflictError(ValueError):
     """Raised when an NFC card is a parameter or go card.
 
@@ -33,13 +48,17 @@ _CARD_CONFLICT_MESSAGE = (
 
 
 def _is_valid_generated_id(story_id: str) -> bool:
-    """Defense-in-depth: reject path-traversal characters in generated ids.
+    """Defense-in-depth: a generated id must be a single folder name.
 
     The router layer enforces canonical UUID format for HTTP requests.
-    This service-level guard prevents misuse from any call site by
-    blocking ``..`` and ``/`` in the id string.
+    This service-level guard prevents misuse from any call site: it rejects
+    the empty string, ``.``, ``..``, anything with a path separator or a
+    NUL byte, so no id can ever address more than one generated-story
+    folder. UUID format is NOT required: old ids and tests use other names.
     """
-    return ".." not in story_id and "/" not in story_id
+    if not story_id or "\x00" in story_id:
+        return False
+    return Path(story_id).name == story_id
 
 
 class StoryManager:
@@ -53,21 +72,193 @@ class StoryManager:
         """Initialize StoryManager."""
         self._lock = threading.RLock()
 
+    def _backup_file(self) -> Path:
+        """Path of the index backup copy.
+
+        Computed on every use: tests repoint INDEX_FILE at a tmp tree.
+        """
+        return self.INDEX_FILE.with_name(self.INDEX_FILE.name + ".bak")
+
+    @staticmethod
+    def _validate_index_data(data: object) -> dict | None:
+        """Validate a decoded index. Returns the dict, or None if damaged.
+
+        Valid: a dict whose ``stories`` is a dict of dicts; ``nfc_to_story``
+        and ``cards``, when present, are dicts (of dicts for ``cards``);
+        ``version``, when present, is an int. A missing ``nfc_to_story`` is
+        filled with ``{}`` — such a library lists fine today and must not
+        become "damaged".
+        """
+        if not isinstance(data, dict):
+            return None
+        stories = data.get("stories")
+        if not isinstance(stories, dict):
+            return None
+        if not all(isinstance(v, dict) for v in stories.values()):
+            return None
+        # A null value counts as present, hence as damaged: callers index into it.
+        if not isinstance(data.get("nfc_to_story", {}), dict):
+            return None
+        cards = data.get("cards", {})
+        if not isinstance(cards, dict):
+            return None
+        if not all(isinstance(v, dict) for v in cards.values()):
+            return None
+        if not isinstance(data.get("version", 1), int):
+            return None
+        data.setdefault("nfc_to_story", {})
+        return data
+
+    def _read_index_file(self, path: Path) -> dict | None:
+        """Read and validate a JSON index file.
+
+        Returns None when the file is damaged: unreadable JSON, non-UTF-8
+        bytes, or a structure that fails validation. An OSError (permissions,
+        disk) is NOT damage and propagates: it may be transient.
+        """
+        try:
+            raw = path.read_text(encoding="utf-8")
+        except UnicodeDecodeError:
+            return None
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError:
+            return None
+        return self._validate_index_data(data)
+
+    def _write_backup(self, index: dict) -> None:
+        """Write the backup copy of ``index``. Failures are logged, never raised:
+        the index itself is already saved, so a failed copy must not break the
+        operation that saved it.
+        """
+        try:
+            write_json_atomic(self._backup_file(), index, indent=2)
+        except OSError:
+            print(
+                json.dumps({"event": "story_index_backup_failed"}),
+                file=sys.stderr,
+            )
+
+    def _quarantine_damaged_index(self) -> str:
+        """COPY the damaged index aside as ``stories.json.damaged-<AAAAMMDD-HHMMSS>``.
+
+        Copy, not move: a power cut between the two recovery steps must never
+        leave the index without a file. Never overwrites an earlier
+        ``damaged-`` file — the robot boots without a clock, so the timestamp
+        can repeat: a numeric suffix is added when one exists. Returns the
+        new file's name.
+        """
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        base = f"{self.INDEX_FILE.name}.damaged-{stamp}"
+        name = base
+        n = 0
+        while (self.INDEX_FILE.parent / name).exists():
+            n += 1
+            name = f"{base}-{n}"
+        target = self.INDEX_FILE.parent / name
+        try:
+            shutil.copy2(self.INDEX_FILE, target)
+        except OSError:
+            # A full disk must not gather one partial copy per read.
+            target.unlink(missing_ok=True)
+            raise
+        return name
+
     def _load_index(self) -> dict:
-        """Load story index from JSON file.
+        """Load story index from JSON file, recovering from the backup copy.
+
+        Recovery rules (all under ``self._lock``, an RLock — the sweeper
+        calls this without holding it):
+
+        - Damaged index + valid backup: the damaged file is COPIED to
+          ``stories.json.damaged-<AAAAMMDD-HHMMSS>`` and the good backup is
+          written over INDEX_FILE. Logs ``story_index_recovered``.
+        - Damaged index + no valid backup: logs ``story_index_damaged`` and
+          raises StoryIndexError. The damaged file keeps its bytes in place
+          and no other file is created.
+        - INDEX_FILE missing + valid backup: restored from it. Backup present
+          but damaged: StoryIndexError. Both missing: empty index.
 
         Returns:
             dict with keys: version, stories, nfc_to_story, cards
+
+        Raises:
+            StoryIndexError: damaged index that cannot be recovered, or the
+                index could not be read at all (permissions, disk — may be
+                transient). Nothing is changed in either case.
         """
-        if not self.INDEX_FILE.exists():
-            return {"version": 2, "stories": {}, "nfc_to_story": {}, "cards": {}}
+        with self._lock:
+            backup = self._backup_file()
+            index: dict | None = None
 
-        with open(self.INDEX_FILE) as f:
-            index = json.load(f)
+            if self.INDEX_FILE.exists():
+                try:
+                    index = self._read_index_file(self.INDEX_FILE)
+                except OSError:
+                    # Not damage: a read failure may be transient. Raise
+                    # without touching anything.
+                    raise StoryIndexError(_STORY_INDEX_ERROR_MESSAGE)
+                if index is None:
+                    if backup.exists():
+                        try:
+                            backup_index = self._read_index_file(backup)
+                        except OSError:
+                            raise StoryIndexError(_STORY_INDEX_ERROR_MESSAGE)
+                    else:
+                        backup_index = None
+                    if backup_index is None:
+                        print(
+                            json.dumps({"event": "story_index_damaged"}),
+                            file=sys.stderr,
+                        )
+                        raise StoryIndexError(_STORY_INDEX_ERROR_MESSAGE)
+                    # Set aside first, write after: a power cut between the
+                    # two steps must not leave the index without a file.
+                    try:
+                        quarantined = self._quarantine_damaged_index()
+                        try:
+                            write_json_atomic(self.INDEX_FILE, backup_index, indent=2)
+                        except OSError:
+                            # INDEX_FILE still holds the damaged bytes.
+                            (self.INDEX_FILE.parent / quarantined).unlink()
+                            raise
+                    except OSError:
+                        raise StoryIndexError(_STORY_INDEX_ERROR_MESSAGE)
+                    print(
+                        json.dumps(
+                            {
+                                "event": "story_index_recovered",
+                                "quarantined": quarantined,
+                            }
+                        ),
+                        file=sys.stderr,
+                    )
+                    index = backup_index
+            elif backup.exists():
+                try:
+                    index = self._read_index_file(backup)
+                except OSError:
+                    raise StoryIndexError(_STORY_INDEX_ERROR_MESSAGE)
+                if index is None:
+                    print(
+                        json.dumps({"event": "story_index_damaged"}),
+                        file=sys.stderr,
+                    )
+                    raise StoryIndexError(_STORY_INDEX_ERROR_MESSAGE)
+                try:
+                    write_json_atomic(self.INDEX_FILE, index, indent=2)
+                except OSError:
+                    raise StoryIndexError(_STORY_INDEX_ERROR_MESSAGE)
 
-        if index.get("version", 1) < 2:
-            self._migrate_v1_to_v2(index)
-        return index
+            if index is None:
+                return {"version": 2, "stories": {}, "nfc_to_story": {}, "cards": {}}
+
+            if index.get("version", 1) < 2:
+                self._migrate_v1_to_v2(index)
+            elif not backup.exists():
+                # Existing library without a backup yet: create it now.
+                self._write_backup(index)
+            return index
 
     def _migrate_v1_to_v2(self, index: dict) -> None:
         """Migrate v1 index to v2 by building cards dict from nfc_to_story."""
@@ -79,12 +270,17 @@ class StoryManager:
         self._save_index(index)
 
     def _save_index(self, index: dict) -> None:
-        """Save story index to JSON file.
+        """Save story index to JSON file, then the backup copy.
+
+        Both writes are atomic. If the copy fails it is logged
+        (``story_index_backup_failed``) but nothing is raised: the index is
+        already saved.
 
         Args:
             index: dict with keys: version, stories, nfc_to_story
         """
         write_json_atomic(self.INDEX_FILE, index, indent=2)
+        self._write_backup(index)
 
     def _claim_card(self, index: dict, nfc_uid: str, story_id: str) -> None:
         """Claim an NFC card for a story. Modifies ``index`` in memory.
@@ -485,11 +681,16 @@ class StoryManager:
                 continue
             try:
                 data = json.loads(sj.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                continue
+            if not isinstance(data, dict):
                 continue
             out.append(
                 {
-                    "id": data.get("id", d.name),
+                    # Always the folder name: a story.json "id" can disagree
+                    # with the folder (or be empty), and prune/delete must
+                    # only ever address the folder itself.
+                    "id": d.name,
                     "text_preview": (data.get("text", "") or "")[:120],
                     "parameters": data.get("parameters", []),
                     "created_at": data.get("created_at"),
@@ -528,16 +729,13 @@ class StoryManager:
             )
             return False
         target = self.GENERATED_DIR / story_id
-        # Defense-in-depth path containment check.
+        # Defense-in-depth: the resolved path must be a DIRECT child of the
+        # resolved GENERATED_DIR — never the folder itself, never deeper.
         try:
             resolved = target.resolve()
             gdir_resolved = self.GENERATED_DIR.resolve()
-            if hasattr(resolved, "is_relative_to"):
-                if not resolved.is_relative_to(gdir_resolved):
-                    return False
-            else:
-                if gdir_resolved not in resolved.parents and resolved != gdir_resolved:
-                    return False
+            if resolved.parent != gdir_resolved:
+                return False
         except (OSError, ValueError):
             return False
         if not target.exists():
@@ -565,6 +763,11 @@ class StoryManager:
         with self._lock:
             if not _is_valid_generated_id(generated_id):
                 raise ValueError(f"invalid generated id: {generated_id!r}")
+
+            # Load the index BEFORE creating anything: a damaged index must
+            # not leave an orphan curated folder behind, nor let the later
+            # create_story/delete_generated wipe the generated story.
+            self._load_index()
 
             src_dir = self.GENERATED_DIR / generated_id
             if not src_dir.exists() or not (src_dir / "story.json").exists():

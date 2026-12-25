@@ -3,8 +3,8 @@
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI, Response
-from fastapi.responses import RedirectResponse
+from fastapi import FastAPI, Request, Response
+from fastapi.responses import JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 
 from app.config import get_config_manager
@@ -24,7 +24,7 @@ from app.services.capability_probe import probe_capability
 from app.services.hardware_manager import HardwareManager
 from app.services.origin_guard import OriginGuardMiddleware
 from app.services.story_generator import StoryGenerator
-from app.services.story_manager import StoryManager
+from app.services.story_manager import StoryIndexError, StoryManager
 from app.services.swap_orchestrator import SwapOrchestrator
 from app.services.tts_pipeline import TTSPipeline
 
@@ -264,9 +264,12 @@ async def lifespan(app: FastAPI):
         content_dir = Path("content/stories")
         content_dir.mkdir(parents=True, exist_ok=True)
 
-        # Ensure stories index exists
+        # Ensure stories index exists. Only when there is no index AND no
+        # backup: a damaged index with a valid .bak must be recovered by
+        # StoryManager, not overwritten with an empty one at boot.
         index_file = content_dir / "stories.json"
-        if not index_file.exists():
+        backup_file = content_dir / "stories.json.bak"
+        if not index_file.exists() and not backup_file.exists():
             import json
 
             index_file.write_text(
@@ -407,6 +410,14 @@ app = FastAPI(
     version="0.1.0",
     lifespan=lifespan,
 )
+
+
+@app.exception_handler(StoryIndexError)
+async def story_index_error_handler(
+    request: Request, exc: StoryIndexError
+) -> JSONResponse:
+    """A damaged story library is a server-side condition: 503, nothing changed."""
+    return JSONResponse(status_code=503, content={"detail": str(exc)})
 
 
 class NoStoreApiMiddleware:

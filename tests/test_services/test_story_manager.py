@@ -722,10 +722,10 @@ class TestAtomicWrites:
             json.dumps({"version": 2, "stories": {}, "nfc_to_story": {}, "cards": {}})
         )
 
-        call_count = {"n": 0}
+        written = []
 
         def counting_write(path, data, **kwargs):
-            call_count["n"] += 1
+            written.append(path)
 
         monkeypatch.setattr(
             "app.services.story_manager.write_json_atomic", counting_write
@@ -733,7 +733,9 @@ class TestAtomicWrites:
 
         story_manager.create_story(**story_create_data)
 
-        assert call_count["n"] == 1
+        # The backup copy is written the same way (T17).
+        assert written.count(story_manager.INDEX_FILE) == 1
+        assert written[-1] == story_manager._backup_file()
 
     def test_attach_cover_uses_atomic_write(
         self, story_manager: StoryManager, tmp_path: Path, monkeypatch
