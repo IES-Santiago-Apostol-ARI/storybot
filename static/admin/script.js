@@ -2258,7 +2258,7 @@ async function connectWifiDirect(ssid) {
         const response = await fetch('/api/wifi/connect', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ ssid: ssid, password: '00000000' }),
+            body: JSON.stringify({ ssid: ssid, password: '' }),
         });
         const data = await response.json();
         if (data.ok) {

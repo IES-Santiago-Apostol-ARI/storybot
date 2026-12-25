@@ -18,7 +18,17 @@ class WifiConnectRequest(BaseModel):
     """Request to connect to a WiFi network."""
 
     ssid: str = Field(..., min_length=1, description="Network SSID")
-    password: str = Field(..., min_length=8, description="WPA2 password (8+ chars)")
+    password: str = Field(
+        ...,
+        description="WPA2 password (8+ chars); empty string for open networks",
+    )
+
+    @field_validator("password")
+    @classmethod
+    def password_length(cls, v: str) -> str:
+        if v and len(v) < 8:
+            raise ValueError("password must be empty or at least 8 characters")
+        return v
 
     @field_validator("ssid")
     @classmethod

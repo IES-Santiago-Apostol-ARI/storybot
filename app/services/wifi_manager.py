@@ -2,9 +2,16 @@
 
 import asyncio
 import json
-import re
+import secrets
 import shutil
 import sys
+
+# Prefix for the temporary profile name used while a new connection is
+# being proven; leftovers from interrupted attempts are cleaned up.
+TMP_PREFIX = "storybot-tmp-"
+
+# Serializes connect() calls so two rapid attempts cannot interleave.
+_CONNECT_LOCK = asyncio.Lock()
 
 
 def _redact_args(args: list[str]) -> list[str]:
@@ -215,81 +222,163 @@ class RealWifiManager(WifiManager):
                 return parts[1]
         return None
 
-    async def _delete_profiles_for(self, ssid: str) -> None:
-        """Delete saved WiFi profiles named after ssid ("X", "X 1", "X 2"...).
+    async def _list_wireless_profiles(self) -> list[tuple[str, str, str]] | None:
+        """Return (UUID, NAME, DEVICE) of saved 802-11-wireless profiles.
 
-        Earlier attempts (e.g. with a wrong password) leave profiles behind
-        that nmcli would otherwise reuse with stale or incomplete secrets.
+        On failure, logs the error and returns None: without the listing the
+        connection to restore after a failed attempt is unknown.
         """
-        stdout, _, rc = await _run_nmcli(
-            "-t", "-f", "UUID,NAME,TYPE", "connection", "show"
+        stdout, stderr, rc = await _run_nmcli(
+            "-t", "-f", "UUID,NAME,TYPE,DEVICE", "connection", "show"
         )
         if rc != 0:
-            return
-        name_re = re.compile(re.escape(ssid) + r"( \d+)?")
+            _log_event("wifi_profile_list_failed", detail=stderr)
+            return None
+        profiles: list[tuple[str, str, str]] = []
         for line in stdout.splitlines():
             parts = _split_terse(line)
-            if (
-                len(parts) >= 3
-                and parts[2] == "802-11-wireless"
-                and name_re.fullmatch(parts[1])
-            ):
-                await _run_nmcli("connection", "delete", "uuid", parts[0])
+            if len(parts) >= 4 and parts[2] == "802-11-wireless":
+                profiles.append((parts[0], parts[1], parts[3]))
+        return profiles
+
+    async def _read_profile_ssid(self, uuid: str) -> str | None:
+        """Return the real 802-11-wireless SSID of a profile, or None.
+
+        None means the read failed; callers must not delete the profile.
+        """
+        stdout, _, rc = await _run_nmcli(
+            "-e",
+            "no",
+            "-g",
+            "802-11-wireless.ssid",
+            "connection",
+            "show",
+            "uuid",
+            uuid,
+        )
+        # -g prints the bare value (no field name) and -e no leaves it unescaped.
+        return stdout if rc == 0 and stdout else None
 
     async def connect(self, ssid: str, password: str) -> bool:
-        """Connect to a WiFi network.
+        """Connect to a WiFi network without risking the current connection.
 
-        Builds an explicit NM connection profile (persists across reboots)
-        instead of using `nmcli device wifi connect`, which on some NM
-        versions fails with "key-mgmt: property is missing" or reuses a
-        stale profile left by an earlier attempt. If activation fails the
-        new profile is removed, so a wrong password is not retried forever.
+        The new profile is created under a temporary name
+        (``storybot-tmp-<random>``) with autoconnect off and only activated
+        once it works. Saved profiles are removed afterwards, matched by
+        their REAL SSID (never by profile name). If activation fails, the
+        temporary profile is deleted and the previously active profile is
+        reactivated, so a wrong password can never leave the device offline.
+        The whole operation runs under a module-level lock so two rapid
+        attempts cannot interleave.
         """
-        iface = await self._detect_wifi_interface()
-        key_mgmt = _key_mgmt_for(await self._lookup_security(iface, ssid))
-        await self._delete_profiles_for(ssid)
+        async with _CONNECT_LOCK:
+            iface = await self._detect_wifi_interface()
+            security = await self._lookup_security(iface, ssid)
+            key_mgmt = _key_mgmt_for(security)
+            if not password:
+                if security is None:
+                    # Unknown network: treat as open instead of guessing WPA.
+                    key_mgmt = None
+                elif key_mgmt is not None:
+                    _log_event("wifi_password_required", ssid=ssid)
+                    return False
 
-        # PSK passed in argv for now. A future variant using 'nmcli --ask'
-        # with the password piped via stdin avoids a brief exposure in 'ps'
-        # output, but requires manual verification on the Jetson hardware.
-        add_args = [
-            "connection",
-            "add",
-            "type",
-            "wifi",
-            "ifname",
-            iface,
-            "con-name",
-            ssid,
-            "ssid",
-            ssid,
-            "connection.autoconnect",
-            "yes",
-        ]
-        if key_mgmt is not None:
-            add_args += ["wifi-sec.key-mgmt", key_mgmt, "wifi-sec.psk", password]
-        _, stderr, rc = await _run_nmcli(*add_args)
-        if rc != 0:
-            _log_event("wifi_profile_add_failed", ssid=ssid, detail=stderr)
-            return False
+            # Snapshot saved profiles BEFORE touching anything.
+            wireless = await self._list_wireless_profiles()
+            if wireless is None:
+                return False
+            previous = next((uuid for uuid, _, dev in wireless if dev == iface), None)
+            # Clean leftovers from interrupted attempts: temporary profiles
+            # that are not active.
+            for uuid, name, dev in wireless:
+                if name.startswith(TMP_PREFIX) and dev in ("", "--"):
+                    await _run_nmcli("connection", "delete", "uuid", uuid)
 
-        # Association + DHCP can take well over 20s on busy/mesh networks.
-        _, stderr, rc = await _run_nmcli(
-            "--wait",
-            "60",
-            "connection",
-            "up",
-            "id",
-            ssid,
-            "ifname",
-            iface,
-            timeout_s=75.0,
-        )
-        if rc != 0:
-            _log_event("wifi_connect_failed", ssid=ssid, detail=stderr)
-            await _run_nmcli("connection", "delete", "id", ssid)
-            return False
-        return True
+            # PSK passed in argv for now. A future variant using 'nmcli --ask'
+            # with the password piped via stdin avoids a brief exposure in 'ps'
+            # output, but requires manual verification on the Jetson hardware.
+            temp_name = TMP_PREFIX + secrets.token_hex(4)
+            add_args = [
+                "connection",
+                "add",
+                "type",
+                "wifi",
+                "ifname",
+                iface,
+                "con-name",
+                temp_name,
+                "ssid",
+                ssid,
+                "connection.autoconnect",
+                "no",
+            ]
+            if key_mgmt is not None:
+                add_args += ["wifi-sec.key-mgmt", key_mgmt, "wifi-sec.psk", password]
+            _, stderr, rc = await _run_nmcli(*add_args)
+            if rc != 0:
+                _log_event("wifi_profile_add_failed", ssid=ssid, detail=stderr)
+                return False
+
+            # Association + DHCP can take well over 20s on busy/mesh networks.
+            _, stderr, rc = await _run_nmcli(
+                "--wait",
+                "60",
+                "connection",
+                "up",
+                "id",
+                temp_name,
+                "ifname",
+                iface,
+                timeout_s=75.0,
+            )
+            if rc != 0:
+                _log_event("wifi_connect_failed", ssid=ssid, detail=stderr)
+                # A failure to delete the temporary profile must not prevent
+                # reactivating the previous connection.
+                await _run_nmcli("connection", "delete", "id", temp_name)
+                if previous is not None:
+                    _, restore_stderr, restore_rc = await _run_nmcli(
+                        "--wait",
+                        "30",
+                        "connection",
+                        "up",
+                        "uuid",
+                        previous,
+                        timeout_s=40.0,
+                    )
+                    if restore_rc != 0:
+                        _log_event(
+                            "wifi_restore_failed",
+                            ssid=ssid,
+                            detail=restore_stderr,
+                        )
+                return False
+
+            # It works: give the profile its real name and re-enable
+            # autoconnect. If the rename fails, keep everything (including
+            # the old profiles) and report success.
+            _, stderr, rc = await _run_nmcli(
+                "connection",
+                "modify",
+                "id",
+                temp_name,
+                "connection.id",
+                ssid,
+                "connection.autoconnect",
+                "yes",
+            )
+            if rc != 0:
+                _log_event("wifi_profile_rename_failed", ssid=ssid, detail=stderr)
+                return True
+
+            # Delete saved profiles whose REAL SSID matches exactly; the
+            # profile name counts for nothing. A failed SSID read keeps
+            # the profile.
+            for uuid, _, _ in wireless:
+                real_ssid = await self._read_profile_ssid(uuid)
+                if real_ssid == ssid:
+                    await _run_nmcli("connection", "delete", "uuid", uuid)
+            return True
 
     async def disconnect(self) -> bool:
         """Disconnect from current WiFi without deleting the profile.
@@ -306,7 +395,7 @@ class RealWifiManager(WifiManager):
             "--active",
         )
         for line in stdout.splitlines():
-            parts = line.split(":", 2)
+            parts = _split_terse(line)
             if len(parts) >= 3 and parts[1] == "802-11-wireless":
                 conn_name = parts[0]
                 _, _, down_rc = await _run_nmcli("connection", "down", conn_name)

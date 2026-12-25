@@ -71,6 +71,23 @@ class TestWifiConnectRequestModel:
         with pytest.raises(Exception):
             WifiConnectRequest(ssid="Home", password="short")
 
+    def test_empty_password_allowed_for_open_network(self):
+        """An empty password is valid (open network)."""
+        req = WifiConnectRequest(ssid="OpenNet", password="")
+        assert req.password == ""
+
+    def test_seven_char_password_rejected(self):
+        with pytest.raises(Exception):
+            WifiConnectRequest(ssid="Home", password="1234567")
+
+    def test_eight_char_password_valid(self):
+        req = WifiConnectRequest(ssid="Home", password="12345678")
+        assert req.password == "12345678"
+
+    def test_missing_password_rejected(self):
+        with pytest.raises(Exception):
+            WifiConnectRequest(ssid="Home")
+
     def test_ssid_starting_with_dash_rejected(self):
         with pytest.raises(Exception):
             WifiConnectRequest(ssid="-test", password="secret123")
@@ -240,7 +257,8 @@ class TestConnect:
 
     @staticmethod
     def _procs(security=b"MyNetwork:WPA2\n", profiles=b"", add_rc=0, up_rc=0):
-        """detect, security lookup, profile list, add, up (+ delete on failure)."""
+        """detect, security lookup, profile list, add, up, then modify on
+        success or delete of the temporary profile on failure."""
         return [
             _make_subprocess_mock(stdout=b"wlP1p1s0:wifi\n"),
             _make_subprocess_mock(stdout=security),
@@ -266,7 +284,9 @@ class TestConnect:
         mgr = RealWifiManager()
         assert await mgr.connect("MyNetwork", "badpass123") is False
         delete_args = mock_exec.call_args_list[5].args
-        assert delete_args[1:] == ("connection", "delete", "id", "MyNetwork")
+        assert delete_args[1:3] == ("connection", "delete")
+        assert delete_args[3] == "id"
+        assert delete_args[4].startswith("storybot-tmp-")
 
     @patch("app.services.wifi_manager.asyncio.create_subprocess_exec")
     async def test_connect_add_failure_returns_false(self, mock_exec):
@@ -286,9 +306,12 @@ class TestConnect:
         assert add_args[add_args.index("ifname") + 1] == "wlP1p1s0"
         assert add_args[add_args.index("wifi-sec.key-mgmt") + 1] == "wpa-psk"
         assert add_args[add_args.index("wifi-sec.psk") + 1] == "testpass123"
+        # The profile is added under a temporary name, not the SSID.
+        temp_name = add_args[add_args.index("con-name") + 1]
+        assert temp_name.startswith("storybot-tmp-")
         up_args = mock_exec.call_args_list[4].args
         assert "up" in up_args
-        assert "MyNetwork" in up_args
+        assert up_args[up_args.index("id") + 1] == temp_name
 
     @patch("app.services.wifi_manager.asyncio.create_subprocess_exec")
     async def test_connect_wpa3_only_uses_sae(self, mock_exec):
@@ -308,17 +331,25 @@ class TestConnect:
         assert "00000000" not in add_args
 
     @patch("app.services.wifi_manager.asyncio.create_subprocess_exec")
-    async def test_connect_deletes_stale_profiles_for_ssid(self, mock_exec):
-        """Profiles left by earlier attempts ("X", "X 1") are removed first."""
+    async def test_connect_deletes_profiles_with_same_real_ssid(self, mock_exec):
+        """After success, profiles whose REAL SSID matches are removed by
+        UUID; profile names and other types are irrelevant."""
         profiles = (
-            b"u1:MyNetwork:802-11-wireless\n"
-            b"u2:MyNetwork 1:802-11-wireless\n"
-            b"u3:MyNetworkGuest:802-11-wireless\n"
-            b"u4:MyNetwork:802-3-ethernet\n"
+            b"u1:MyNetwork:802-11-wireless:\n"
+            b"u2:MyNetwork 1:802-11-wireless:\n"
+            b"u3:MyNetworkGuest:802-11-wireless:\n"
+            b"u4:MyNetwork:802-3-ethernet:\n"
         )
         procs = self._procs(profiles=profiles)
-        # Two deletes are inserted between the profile list and the add.
-        procs[3:3] = [_make_subprocess_mock(), _make_subprocess_mock()]
+        # Real-SSID read + delete per matching profile (u4 is ethernet,
+        # never read). u3's real SSID does not match, so it is not deleted.
+        procs += [
+            _make_subprocess_mock(stdout=b"MyNetwork\n"),
+            _make_subprocess_mock(),  # delete u1
+            _make_subprocess_mock(stdout=b"MyNetwork\n"),
+            _make_subprocess_mock(),  # delete u2
+            _make_subprocess_mock(stdout=b"MyNetworkGuest\n"),
+        ]
         mock_exec.side_effect = procs
         mgr = RealWifiManager()
         assert await mgr.connect("MyNetwork", "secret123") is True
@@ -374,6 +405,21 @@ class TestDisconnect:
         mgr = RealWifiManager()
         result = await mgr.disconnect()
         assert result is False
+
+    @patch("app.services.wifi_manager.asyncio.create_subprocess_exec")
+    async def test_disconnect_handles_colon_in_profile_name(self, mock_exec):
+        """A profile name containing ':' (escaped as 'Mi\\:Red' in nmcli -t
+        output) must reach 'connection down' unescaped."""
+        active_proc = _make_subprocess_mock(
+            stdout=b"Mi\\:Red:802-11-wireless:wlP1p1s0\n"
+        )
+        down_proc = _make_subprocess_mock(returncode=0)
+        mock_exec.side_effect = [active_proc, down_proc]
+        mgr = RealWifiManager()
+        result = await mgr.disconnect()
+        assert result is True
+        down_args = mock_exec.call_args_list[1].args
+        assert down_args[-1] == "Mi:Red"
 
 
 # ---------------------------------------------------------------------------
