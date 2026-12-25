@@ -43,6 +43,14 @@ class NFCService(HardwareService):
         """
         ...
 
+    def subscribers(self) -> list[Callable[[str], None]]:
+        """Return a copy of the registered card callbacks.
+
+        rescan() reads them from the old service BEFORE its shutdown (which
+        clears them) and re-subscribes them on the new service.
+        """
+        ...
+
     @property
     def is_polling(self) -> bool:
         """Check if currently polling."""
@@ -150,16 +158,29 @@ class RealNFCService(NFCService):
         """Claim the start under the lock, build the monitor outside it.
 
         Rolls the claim back if _start_monitor raises so the next caller can
-        retry; the exception is re-raised to the caller.
+        retry; the exception is re-raised to the caller. addObserver may have
+        added the observer before failing, so the half-added observer is
+        removed first — otherwise every retry would leak another one.
         """
         if not self._claim_monitor_start():
             return
         try:
             self._start_monitor()
         except Exception:
+            self._teardown_monitor()
             with self._lock:
                 self._polling = False
             raise
+
+    def _teardown_monitor(self) -> None:
+        """Delete the observer (if any) and clear the monitor references."""
+        if self._monitor is not None and self._observer is not None:
+            try:
+                self._monitor.deleteObserver(self._observer)
+            except Exception:
+                pass
+        self._monitor = None
+        self._observer = None
 
     def _start_monitor(self) -> None:
         """Start CardMonitor background thread. Caller must hold the claim."""
@@ -175,11 +196,23 @@ class RealNFCService(NFCService):
 
         logger = logging.getLogger(__name__)
         while not self._shutdown_event.wait(RETRY_INTERVAL_SECONDS):
-            if self._check_availability():
+            try:
+                if not self._check_availability():
+                    continue
                 logger.info("NFC reader detected after replug — starting monitor")
-                self._available = True
                 self._try_start_monitor()
-                break
+            except Exception as e:
+                # A failing iteration must not kill the retry thread.
+                logger.warning("NFC retry iteration failed: %s", type(e).__name__)
+                continue
+            # _available flips to True only after the monitor started cleanly.
+            self._available = True
+            break
+
+    def subscribers(self) -> list[Callable[[str], None]]:
+        """Return a copy of the registered callbacks (under the lock)."""
+        with self._lock:
+            return list(self._callbacks)
 
     async def start_polling(self, callback: Callable[[str], None]) -> None:
         """Register callback.
@@ -229,8 +262,14 @@ class RealNFCService(NFCService):
 
         self._available = self._check_availability()
         if self._available:
-            self._try_start_monitor()
-        else:
+            try:
+                self._try_start_monitor()
+            except Exception:
+                # Reader present but the monitor failed to start — fall back
+                # to the retry thread instead of propagating, so a failing
+                # reader cannot take down the other services' detection.
+                self._available = False
+        if not self._available:
             logging.getLogger(__name__).warning(
                 "NFC reader not available at startup — retrying every %.0fs. "
                 "After reboot, unplug and replug the ACR122U.",
@@ -247,13 +286,7 @@ class RealNFCService(NFCService):
         with self._lock:
             self._polling = False
             self._callbacks.clear()
-        if self._monitor is not None and self._observer is not None:
-            try:
-                self._monitor.deleteObserver(self._observer)
-            except Exception:
-                pass
-        self._monitor = None
-        self._observer = None
+        self._teardown_monitor()
 
 
 class MockNFCService(NFCService):
@@ -287,6 +320,10 @@ class MockNFCService(NFCService):
         elif callback in self._callbacks:
             self._callbacks.remove(callback)
         self._polling = bool(self._callbacks)
+
+    def subscribers(self) -> list[Callable[[str], None]]:
+        """Return a copy of the registered callbacks."""
+        return list(self._callbacks)
 
     @property
     def is_polling(self) -> bool:

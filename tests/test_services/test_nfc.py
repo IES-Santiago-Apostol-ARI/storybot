@@ -432,3 +432,137 @@ class TestMonitorStartRace:
             with pytest.raises(RuntimeError):
                 service._try_start_monitor()
         assert service.is_polling is False
+
+
+class TestNFCRetryResilience:
+    """T14: a failing reader must not kill initialize() nor the retry thread."""
+
+    @pytest.mark.asyncio
+    async def test_initialize_survives_monitor_failure_and_retry_connects(
+        self, monkeypatch
+    ):
+        """Reader available but _start_monitor failing twice: initialize() does
+        not raise, status is not_connected, and the retry thread eventually
+        connects (status ok)."""
+        import app.services.nfc_handler as nh
+
+        monkeypatch.setattr(nh, "RETRY_INTERVAL_SECONDS", 0.01)
+        service = RealNFCService()
+        monkeypatch.setattr(service, "_check_availability", lambda: True)
+        attempts = {"n": 0}
+
+        def flaky_start():
+            attempts["n"] += 1
+            if attempts["n"] <= 2:
+                raise RuntimeError("boom")
+            service._observer = object()
+            service._monitor = mock.MagicMock()
+
+        monkeypatch.setattr(service, "_start_monitor", flaky_start)
+        await service.initialize()  # must not raise
+        status = await service.get_status()
+        assert status["status"] == "not_connected"
+
+        for _ in range(500):
+            status = await service.get_status()
+            if status["status"] == "ok":
+                break
+            await asyncio.sleep(0.01)
+        assert status["status"] == "ok"
+        await service.shutdown()
+
+    @pytest.mark.asyncio
+    async def test_retry_loop_survives_check_availability_error(self, monkeypatch):
+        """_check_availability raising on one iteration must not kill the thread."""
+        import app.services.nfc_handler as nh
+
+        monkeypatch.setattr(nh, "RETRY_INTERVAL_SECONDS", 0.01)
+        service = RealNFCService()
+        checks = {"n": 0}
+
+        def flaky_check():
+            checks["n"] += 1
+            if checks["n"] == 2:
+                raise RuntimeError("check boom")
+            return True
+
+        monkeypatch.setattr(service, "_check_availability", flaky_check)
+        monkeypatch.setattr(
+            service, "_start_monitor", mock.MagicMock(side_effect=RuntimeError("boom"))
+        )
+        await service.initialize()
+        assert service._retry_thread is not None
+        await asyncio.sleep(0.1)
+        assert service._retry_thread.is_alive()
+        assert checks["n"] >= 3
+        await service.shutdown()
+        service._retry_thread.join(timeout=1)
+        assert not service._retry_thread.is_alive()
+
+    @pytest.mark.asyncio
+    async def test_shutdown_during_retries_ends_thread(self, monkeypatch):
+        """shutdown() while the retry thread is waiting must end it."""
+        import app.services.nfc_handler as nh
+
+        monkeypatch.setattr(nh, "RETRY_INTERVAL_SECONDS", 0.01)
+        service = RealNFCService()
+        monkeypatch.setattr(service, "_check_availability", lambda: False)
+        await service.initialize()
+        assert service._retry_thread is not None
+        assert service._retry_thread.is_alive()
+        await service.shutdown()
+        service._retry_thread.join(timeout=1)
+        assert not service._retry_thread.is_alive()
+
+    def test_add_observer_failure_removes_observer(self, monkeypatch):
+        """addObserver raising AFTER adding the observer: the half-added
+        observer must be deleted so retries don't leak one each time."""
+        service = RealNFCService()
+        service._available = True
+        added: list = []
+        deleted: list = []
+
+        class BadMonitor:
+            def addObserver(self, observer):  # noqa: N802
+                added.append(observer)
+                raise RuntimeError("boom")
+
+            def deleteObserver(self, observer):  # noqa: N802
+                deleted.append(observer)
+
+        import smartcard.CardMonitoring as card_monitoring  # noqa: N813
+
+        monkeypatch.setattr(card_monitoring, "CardMonitor", BadMonitor)
+        with pytest.raises(RuntimeError):
+            service._try_start_monitor()
+        assert len(added) == 1
+        assert deleted == added
+        assert service._monitor is None
+        assert service._observer is None
+
+    def test_subscribers_returns_copy(self):
+        """subscribers() hands out a copy — mutating it must not affect the
+        service's callback list."""
+        service = MockNFCService()
+
+        def cb(uid: str) -> None:
+            pass
+
+        asyncio.run(service.start_polling(cb))
+        subs = service.subscribers()
+        assert subs == [cb]
+        subs.append(lambda uid: None)
+        assert len(service.subscribers()) == 1
+
+    def test_real_subscribers_returns_copy(self):
+        """RealNFCService.subscribers() also returns an isolated copy."""
+        service = RealNFCService()
+
+        def cb(uid: str) -> None:
+            pass
+
+        service._callbacks.append(cb)
+        subs = service.subscribers()
+        assert subs == [cb]
+        subs.clear()
+        assert service.subscribers() == [cb]

@@ -81,6 +81,10 @@ class GpioDispatcher:
         # Drop-on-busy guard: a double press must not print twice.
         self._image_busy = False
 
+        # Strong reference to the in-flight image print task: the event loop
+        # only keeps weak references and could drop it mid-flight.
+        self._image_task: asyncio.Task | None = None
+
     # ------------------------------------------------------------------ #
     # Debounce
     # ------------------------------------------------------------------ #
@@ -109,6 +113,14 @@ class GpioDispatcher:
             self._handle_animation()
         elif button == "image":
             self._handle_image()
+
+    def set_audio_player(self, audio_player: Any) -> None:
+        """Re-point the interrupt handler at the current audio player.
+
+        rescan() replaces the "audio" service; without this the interrupt
+        button would keep stopping the orphaned old player.
+        """
+        self._audio_player = audio_player
 
     async def _handle_power(self) -> None:
         """BTN-01/D-03: delegate to the shared poweroff helper (monkeypatch seam)."""
@@ -156,7 +168,9 @@ class GpioDispatcher:
             self._error_blink()
             return
         self._image_busy = True
-        asyncio.create_task(self._print_last_cover())
+        # Keep a strong reference: the loop only stores weak references and
+        # could discard the task mid-flight.
+        self._image_task = asyncio.create_task(self._print_last_cover())
 
     async def _print_last_cover(self) -> None:
         """Rainbow ack on success; error blink on failure (e.g. printer off —

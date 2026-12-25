@@ -254,6 +254,44 @@ class TestImageHandler:
 
         assert printer.print_sticker.await_count == 1
 
+    @pytest.mark.asyncio
+    async def test_image_task_stored_on_dispatcher(self, fake_clock, last_cover):
+        """T14: the in-flight print task is kept on the dispatcher — the loop
+        only holds weak references and could drop it mid-flight."""
+        last_cover.write_bytes(b"png")
+        gate = asyncio.Event()
+
+        async def slow_print(_path):
+            await gate.wait()
+
+        printer = MagicMock(print_sticker=AsyncMock(side_effect=slow_print))
+        d = _dispatcher(printer=printer, now=fake_clock)
+
+        await d._handle_event("image")
+        await asyncio.sleep(0)
+        assert d._image_task is not None
+        assert not d._image_task.done()
+        gate.set()
+        await _drain_tasks()
+
+
+class TestSetAudioPlayer:
+    """T14: rescan re-points the interrupt button at the new audio player."""
+
+    @pytest.mark.asyncio
+    async def test_interrupt_uses_new_audio_player(self):
+        old = MagicMock()
+        old.stop = AsyncMock()
+        new = MagicMock()
+        new.stop = AsyncMock()
+        d = _dispatcher(audio_player=old)
+
+        d.set_audio_player(new)
+        await d._handle_event("interrupt")
+
+        new.stop.assert_awaited_once()
+        old.stop.assert_not_awaited()
+
 
 class TestSaveLastCover:
     def test_copies_and_overwrites(self, tmp_path, monkeypatch):

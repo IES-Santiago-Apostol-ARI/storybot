@@ -225,6 +225,135 @@ class TestLEDEndpoints:
         assert response.status_code == 503
 
 
+class TestRescanRoute:
+    """T14: POST /api/system/rescan relinks consumers and feeds the beacon."""
+
+    def test_rescan_repoints_gpio_dispatcher_audio(self, client):
+        """After rescan the dispatcher stops the CURRENT audio player."""
+        response = client.post("/api/system/rescan")
+        assert response.status_code == 200
+        dispatcher = app.state.gpio_dispatcher
+        assert dispatcher is not None
+        assert dispatcher._audio_player is app.state.hardware.get_service("audio")
+
+    def test_rescan_set_health_down_when_service_fails(self, client, monkeypatch):
+        """A service failing during rescan lights the warning beacon."""
+        from unittest.mock import patch
+
+        animator = app.state.led_animator
+        health_calls: list[bool] = []
+        monkeypatch.setattr(
+            animator, "set_health", lambda down: health_calls.append(down)
+        )
+        with patch(
+            "app.services.audio_player.create_audio_player",
+            side_effect=RuntimeError("boom"),
+        ):
+            response = client.post("/api/system/rescan")
+        assert response.status_code == 200
+        assert health_calls == [True]
+
+    def test_rescan_set_health_up_when_all_ok(self, client, monkeypatch):
+        """No failing service → beacon down=False."""
+        animator = app.state.led_animator
+        health_calls: list[bool] = []
+        monkeypatch.setattr(
+            animator, "set_health", lambda down: health_calls.append(down)
+        )
+        response = client.post("/api/system/rescan")
+        assert response.status_code == 200
+        assert health_calls == [False]
+
+    def test_rescan_conflict_when_in_progress(self, client, monkeypatch):
+        """A second rescan while one is in flight answers 409."""
+        from app.services.hardware_manager import RescanInProgressError
+
+        async def busy(relink=None):
+            raise RescanInProgressError("busy")
+
+        monkeypatch.setattr(app.state.hardware, "rescan", busy)
+        response = client.post("/api/system/rescan")
+        assert response.status_code == 409
+
+    @pytest.mark.asyncio
+    async def test_rescan_route_rebuilds_tts_pipeline_for_new_tts(self, monkeypatch):
+        """Without TESTING and with a brand-new tts, app.state.tts_pipeline
+        uses the new engine. The route function is called directly with a
+        fake request — not the global app."""
+        from types import SimpleNamespace
+
+        from app.routers.system import rescan_hardware
+        from app.services.hardware_manager import HardwareManager
+
+        monkeypatch.delenv("TESTING", raising=False)
+        hw = HardwareManager()
+        old_tts = object()
+        hw.register_service("tts", old_tts)
+        new_tts = object()
+
+        async def fake_rescan(relink=None):
+            hw._services["tts"] = new_tts
+            if relink is not None:
+                relink()
+            return {"hardware": {}, "uptime_seconds": 0.0, "version": "0.1.0"}
+
+        monkeypatch.setattr(hw, "rescan", fake_rescan)
+        state = SimpleNamespace(gpio_dispatcher=None, tts_pipeline=None)
+        request = SimpleNamespace(app=SimpleNamespace(state=state))
+        await rescan_hardware(request=request, hardware=hw, animator=None)
+        assert state.tts_pipeline is not None
+        assert state.tts_pipeline._synth is new_tts
+
+    @pytest.mark.asyncio
+    async def test_rescan_route_keeps_pipeline_for_same_tts(self, monkeypatch):
+        """Same tts instance before/after rescan → pipeline untouched."""
+        from types import SimpleNamespace
+
+        from app.routers.system import rescan_hardware
+        from app.services.hardware_manager import HardwareManager
+
+        monkeypatch.delenv("TESTING", raising=False)
+        hw = HardwareManager()
+        same_tts = object()
+        hw.register_service("tts", same_tts)
+
+        async def fake_rescan(relink=None):
+            if relink is not None:
+                relink()
+            return {"hardware": {}, "uptime_seconds": 0.0, "version": "0.1.0"}
+
+        monkeypatch.setattr(hw, "rescan", fake_rescan)
+        state = SimpleNamespace(gpio_dispatcher=None, tts_pipeline="KEEP")
+        request = SimpleNamespace(app=SimpleNamespace(state=state))
+        await rescan_hardware(request=request, hardware=hw, animator=None)
+        assert state.tts_pipeline == "KEEP"
+
+    @pytest.mark.asyncio
+    async def test_rescan_route_relinks_dispatcher_audio(self, monkeypatch):
+        """relink re-points the dispatcher at the current audio service."""
+        from types import SimpleNamespace
+        from unittest.mock import MagicMock
+
+        from app.routers.system import rescan_hardware
+        from app.services.hardware_manager import HardwareManager
+
+        hw = HardwareManager()
+        audio = object()
+        hw.register_service("audio", audio)
+        dispatcher = MagicMock()
+
+        async def fake_rescan(relink=None):
+            if relink is not None:
+                relink()
+            return {"hardware": {}, "uptime_seconds": 0.0, "version": "0.1.0"}
+
+        monkeypatch.setattr(hw, "rescan", fake_rescan)
+        state = SimpleNamespace(gpio_dispatcher=dispatcher, tts_pipeline=None)
+        request = SimpleNamespace(app=SimpleNamespace(state=state))
+        await rescan_hardware(request=request, hardware=hw, animator=None)
+        dispatcher.set_audio_player.assert_called_once_with(audio)
+
+
 class TestLEDStatePlaybackTracking:
     """KIOSK-01 (D-06/D-07): POST /api/system/led/state sets/clears the
     ``app.state.playback`` snapshot ``{story_id, params, title}``.

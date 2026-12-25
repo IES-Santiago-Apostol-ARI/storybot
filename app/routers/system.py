@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import os
 import re
 from collections.abc import AsyncIterator
 from enum import Enum
@@ -12,7 +13,7 @@ from sse_starlette import EventSourceResponse
 
 from app.dependencies import get_hardware, get_led_animator, get_story_manager
 from app.models.system import SystemStatus
-from app.services.hardware_manager import HardwareManager
+from app.services.hardware_manager import HardwareManager, RescanInProgressError
 from app.services.led_animator import Mode
 from app.services.led_effects import hex_to_rgb
 from app.services.platform_detect import detect_platform
@@ -109,6 +110,7 @@ async def get_system_status(
 
 @router.post("/rescan", response_model=SystemStatus)
 async def rescan_hardware(
+    request: Request,
     hardware: HardwareManager = Depends(get_hardware),
     animator=Depends(get_led_animator),
 ) -> SystemStatus:
@@ -116,13 +118,51 @@ async def rescan_hardware(
 
     Returns:
         Updated SystemStatus after rescan
+
+    Raises:
+        HTTPException: 409 if a rescan is already in progress
     """
-    status_dict = await hardware.rescan()
-    # CR-02: rescan re-creates the "led" service, so re-point the sole-writer
-    # engine at the freshly-probed driver; otherwise it would keep writing to the
-    # orphaned old driver (split-brain / dual SPI owners).
+    old_tts = hardware.get_service("tts")
+
+    def relink() -> None:
+        # CR-02: rescan re-creates the "led" service, so re-point the
+        # sole-writer engine at the freshly-probed driver; otherwise it would
+        # keep writing to the orphaned old driver (split-brain / dual SPI
+        # owners).
+        if animator is not None:
+            animator.set_driver(hardware.get_service("led"))
+        # The interrupt button must stop the NEW audio player, not the one
+        # the rescan just replaced.
+        dispatcher = getattr(request.app.state, "gpio_dispatcher", None)
+        if dispatcher is not None:
+            dispatcher.set_audio_player(hardware.get_service("audio"))
+        # A brand-new TTS engine needs a fresh pipeline. app.state is global,
+        # so skip under TESTING (same guard as main.py) — it would leak into
+        # other tests.
+        new_tts = hardware.get_service("tts")
+        if (
+            new_tts is not None
+            and new_tts is not old_tts
+            and not os.environ.get("TESTING")
+        ):
+            from app.services.tts_pipeline import TTSPipeline
+
+            request.app.state.tts_pipeline = TTSPipeline(synthesizer=new_tts)
+
+    try:
+        status_dict = await hardware.rescan(relink=relink)
+    except RescanInProgressError:
+        raise HTTPException(
+            status_code=409, detail="Ya hay un reescaneo de hardware en curso"
+        )
+    # Same criterion as main.py: any service reporting "error" lights the
+    # idle-only warning beacon.
     if animator is not None:
-        animator.set_driver(hardware.get_service("led"))
+        any_down = any(
+            svc.get("status") == "error"
+            for svc in status_dict.get("hardware", {}).values()
+        )
+        animator.set_health(down=any_down)
     status_dict["platform"] = detect_platform()
     return SystemStatus(**status_dict)
 

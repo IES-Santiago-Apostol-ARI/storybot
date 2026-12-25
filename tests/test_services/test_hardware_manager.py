@@ -1,11 +1,13 @@
 """Tests for hardware manager."""
 
+import asyncio
 from unittest.mock import AsyncMock, patch
 
 import pytest
 
 from app.services.base import HardwareService
-from app.services.hardware_manager import HardwareManager
+from app.services.hardware_manager import HardwareManager, RescanInProgressError
+from app.services.nfc_handler import MockNFCService
 
 
 class MockService(HardwareService):
@@ -323,3 +325,281 @@ class TestDetectHardwareAiGated:
         assert (
             "tts" in status["hardware"]
         ), "Plan 17-03: rescan must preserve ai_enabled=True — tts still present"
+
+
+class _BoomService:
+    """Hardware double whose initialize() raises; tracks shutdown calls."""
+
+    def __init__(self, name: str):
+        self._name = name
+        self.shutdown_count = 0
+
+    @property
+    def is_mock(self) -> bool:
+        return True
+
+    async def get_status(self) -> dict:
+        return {"name": self._name, "is_mock": True, "status": "ok"}
+
+    async def initialize(self, **kwargs) -> None:
+        raise RuntimeError(f"{self._name} init boom")
+
+    async def shutdown(self) -> None:
+        self.shutdown_count += 1
+
+
+class _LoadedTts:
+    """TTS double reporting the model as loaded (or not)."""
+
+    def __init__(self, loaded: bool = True):
+        self.is_loaded = loaded
+        self.shutdown_count = 0
+        self.initialize_count = 0
+
+    @property
+    def is_mock(self) -> bool:
+        return False
+
+    async def get_status(self) -> dict:
+        return {"name": "tts", "is_mock": False, "status": "ok"}
+
+    async def initialize(self) -> None:
+        self.initialize_count += 1
+
+    async def shutdown(self) -> None:
+        self.shutdown_count += 1
+
+
+class _RecordingNfc(MockNFCService):
+    """Mock NFC recording the order of initialize/start_polling calls."""
+
+    def __init__(self):
+        super().__init__()
+        self.events: list[str] = []
+
+    async def initialize(self) -> None:
+        self.events.append("initialize")
+        await super().initialize()
+
+    async def start_polling(self, callback) -> None:
+        self.events.append("start_polling")
+        await super().start_polling(callback)
+
+
+class TestHardwareServiceIsolation:
+    """T14: a failing service must not take the other services down."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("failing", ["tts", "nfc", "led", "audio"])
+    @pytest.mark.parametrize("fail_at", ["factory", "initialize"])
+    async def test_failing_service_isolated(self, monkeypatch, failing, fail_at):
+        """One service failing (factory or initialize) leaves the rest working.
+
+        The failed service is not registered, its half-started instance is
+        shut down, and get_status reports it as error with its message.
+        """
+        monkeypatch.setenv("TESTING", "1")
+        boom = _BoomService(failing)
+
+        def factory_boom():
+            raise RuntimeError("factory boom")
+
+        factory_target = {
+            "tts": "app.services.tts_engine.TTSEngine",
+            "nfc": "app.services.nfc_handler.create_nfc_service",
+            "led": "app.services.led_controller.create_led_service",
+            "audio": "app.services.audio_player.create_audio_player",
+        }[failing]
+        if fail_at == "factory":
+            monkeypatch.setattr(factory_target, factory_boom)
+        else:
+            monkeypatch.setattr(factory_target, lambda: boom)
+
+        hw = HardwareManager()
+        await hw.detect_hardware(ai_enabled=True)
+
+        assert hw.get_service(failing) is None
+        for other in ("tts", "nfc", "led", "audio"):
+            if other != failing:
+                assert hw.get_service(other) is not None
+        status = await hw.get_status()
+        entry = status["hardware"][failing]
+        assert entry["status"] == "error"
+        expected = "factory boom" if fail_at == "factory" else f"{failing} init boom"
+        assert expected in entry["error_message"]
+        if fail_at == "initialize":
+            assert boom.shutdown_count == 1
+        await hw.shutdown()
+
+    @pytest.mark.asyncio
+    async def test_failed_service_recovers_on_next_rescan(self, monkeypatch):
+        """A service that failed and works on the next rescan stops being error."""
+        monkeypatch.setenv("TESTING", "1")
+        calls = {"n": 0}
+
+        def flaky_factory():
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise RuntimeError("boom")
+            return MockNFCService()
+
+        monkeypatch.setattr(
+            "app.services.nfc_handler.create_nfc_service", flaky_factory
+        )
+        hw = HardwareManager()
+        await hw.detect_hardware(ai_enabled=False)
+        status = await hw.get_status()
+        assert status["hardware"]["nfc"]["status"] == "error"
+
+        await hw.rescan()
+        status = await hw.get_status()
+        assert hw.get_service("nfc") is not None
+        assert status["hardware"]["nfc"]["status"] != "error"
+        await hw.shutdown()
+
+
+class TestRescanKeepsLoadedVoice:
+    """T14: a loaded TTS engine survives rescan — no shutdown, no reload."""
+
+    @pytest.mark.asyncio
+    async def test_rescan_keeps_loaded_voice(self, monkeypatch):
+        """Loaded voice: same instance after rescan, no shutdown/initialize."""
+        monkeypatch.setenv("TESTING", "1")
+        hw = HardwareManager()
+        await hw.detect_hardware(ai_enabled=True)
+        loaded = _LoadedTts(loaded=True)
+        hw.register_service("tts", loaded)
+        with patch("app.services.tts_engine.TTSEngine") as mock_tts:
+            mock_tts.return_value.initialize = AsyncMock()
+            await hw.rescan()
+        assert hw.get_service("tts") is loaded
+        assert loaded.shutdown_count == 0
+        assert loaded.initialize_count == 0
+        mock_tts.assert_not_called()
+        await hw.shutdown()
+
+    @pytest.mark.asyncio
+    async def test_rescan_replaces_unloaded_voice(self, monkeypatch):
+        """Unloaded voice: replaced by a fresh engine, old one shut down."""
+        from app.config import Settings
+
+        monkeypatch.setenv("TESTING", "1")
+        hw = HardwareManager()
+        await hw.detect_hardware(ai_enabled=True)
+        unloaded = _LoadedTts(loaded=False)
+        hw.register_service("tts", unloaded)
+        with (
+            patch("app.services.tts_engine.TTSEngine") as mock_tts,
+            patch("app.config.ConfigManager") as mock_cm,
+        ):
+            mock_cm.return_value.load.return_value = Settings(
+                tts_voice="es_ES-test",
+                tts_speaker="F",
+                tts_length_scale=1.0,
+            )
+            mock_tts.return_value.initialize = AsyncMock()
+            await hw.rescan()
+        assert hw.get_service("tts") is not unloaded
+        assert unloaded.shutdown_count == 1
+        await hw.shutdown()
+
+
+class TestRescanPreservesNfcSubscribers:
+    """T14: rescan must carry the NFC subscribers over to the new service."""
+
+    @pytest.mark.asyncio
+    async def test_rescan_preserves_nfc_subscribers(self, monkeypatch):
+        """A tap on the new service reaches the old subscriber exactly once,
+        and the new service subscribes AFTER initialize()."""
+        monkeypatch.setenv("TESTING", "1")
+        monkeypatch.setattr(
+            "app.services.nfc_handler.create_nfc_service", lambda: MockNFCService()
+        )
+        hw = HardwareManager()
+        await hw.detect_hardware(ai_enabled=False)
+        old = hw.get_service("nfc")
+        seen: list[str] = []
+        await old.start_polling(lambda uid: seen.append(uid))
+
+        new = _RecordingNfc()
+        monkeypatch.setattr("app.services.nfc_handler.create_nfc_service", lambda: new)
+        await hw.rescan()
+
+        assert hw.get_service("nfc") is new
+        assert new.events == ["initialize", "start_polling"]
+        new.simulate_tap("AA:BB:CC:01")
+        assert seen == ["AA:BB:CC:01"]
+        await hw.shutdown()
+
+
+class TestRescanGuard:
+    """T14: two concurrent rescans — the second raises, the flag is released."""
+
+    @pytest.mark.asyncio
+    async def test_second_rescan_raises_while_first_runs(self, monkeypatch):
+        """A rescan in flight makes the second one raise RescanInProgressError;
+        once the first finishes, rescanning works again."""
+        monkeypatch.setenv("TESTING", "1")
+        hw = HardwareManager()
+        await hw.detect_hardware(ai_enabled=False)
+
+        gate = asyncio.Event()
+        real_detect = hw.detect_hardware
+
+        async def slow_detect(ai_enabled: bool) -> None:
+            await gate.wait()
+            await real_detect(ai_enabled)
+
+        hw.detect_hardware = slow_detect
+        first = asyncio.create_task(hw.rescan())
+        await asyncio.sleep(0)  # let the first rescan reach the gate
+        with pytest.raises(RescanInProgressError):
+            await hw.rescan()
+        gate.set()
+        await first
+        await hw.rescan()  # repeatable once finished
+        await hw.shutdown()
+
+    @pytest.mark.asyncio
+    async def test_rescan_not_blocked_after_failure(self, monkeypatch):
+        """If detect_hardware raises, the next rescan is not blocked."""
+        monkeypatch.setenv("TESTING", "1")
+        hw = HardwareManager()
+        await hw.detect_hardware(ai_enabled=False)
+        real_detect = hw.detect_hardware
+        calls = {"n": 0}
+
+        async def flaky_detect(ai_enabled: bool) -> None:
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise RuntimeError("boom")
+            await real_detect(ai_enabled)
+
+        hw.detect_hardware = flaky_detect
+        with pytest.raises(RuntimeError):
+            await hw.rescan()
+        await hw.rescan()  # must not raise RescanInProgressError
+        await hw.shutdown()
+
+
+class TestRescanRelink:
+    """T14: rescan(relink=...) calls relink once, with new services registered."""
+
+    @pytest.mark.asyncio
+    async def test_relink_called_once_with_new_services(self, monkeypatch):
+        """relink runs after detect_hardware — the new services are live."""
+        monkeypatch.setenv("TESTING", "1")
+        hw = HardwareManager()
+        await hw.detect_hardware(ai_enabled=False)
+        calls = {"n": 0}
+        seen: dict = {}
+
+        def relink() -> None:
+            calls["n"] += 1
+            seen["nfc"] = hw.get_service("nfc")
+
+        await hw.rescan(relink=relink)
+        assert calls["n"] == 1
+        assert seen["nfc"] is hw.get_service("nfc")
+        assert seen["nfc"] is not None
+        await hw.shutdown()

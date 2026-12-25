@@ -146,7 +146,11 @@ async def read_nfc_cards(
                         ),
                     }
         finally:
-            await nfc_service.stop_polling(card_callback)
+            # Unregister from the service registered NOW: a rescan may have
+            # replaced it while the stream was open (the old one is gone).
+            current = hardware.get_service("nfc")
+            if current is not None:
+                await current.stop_polling(card_callback)
 
     return EventSourceResponse(event_stream(), media_type="text/event-stream")
 

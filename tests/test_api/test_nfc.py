@@ -237,3 +237,66 @@ class TestNFCReadEventStream:
 
         # Cleanup
         await mock_nfc.stop_polling()
+
+    @pytest.mark.asyncio
+    async def test_event_stream_unregisters_from_replaced_service(self):
+        """T14: if a rescan replaces the NFC service while the stream is open,
+        the finally must unregister card_callback from the CURRENT service."""
+        from app.routers.nfc import read_nfc_cards
+
+        first = MagicMock()
+        first.start_polling = AsyncMock()
+        first.stop_polling = AsyncMock()
+        second = MagicMock()
+        second.start_polling = AsyncMock()
+        second.stop_polling = AsyncMock()
+
+        current = {"svc": first}
+        mock_hardware = MagicMock()
+        mock_hardware.get_service.side_effect = lambda name: current["svc"]
+        mock_story_manager = MagicMock()
+
+        response = await read_nfc_cards(
+            request=self._mock_request(),
+            hardware=mock_hardware,
+            story_manager=mock_story_manager,
+        )
+        event_gen = response.body_iterator
+        task = asyncio.create_task(event_gen.__anext__())
+        await asyncio.sleep(0.05)  # let the stream start polling
+        current["svc"] = second  # rescan replaces the service
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+
+        second.stop_polling.assert_awaited_once()
+        first.stop_polling.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_event_stream_close_with_no_service_does_not_raise(self):
+        """T14: get_service("nfc") returning None at close must not raise."""
+        from app.routers.nfc import read_nfc_cards
+
+        svc = MagicMock()
+        svc.start_polling = AsyncMock()
+        svc.stop_polling = AsyncMock()
+        mock_hardware = MagicMock()
+        mock_hardware.get_service.side_effect = [svc, None]
+        mock_story_manager = MagicMock()
+
+        response = await read_nfc_cards(
+            request=self._mock_request(),
+            hardware=mock_hardware,
+            story_manager=mock_story_manager,
+        )
+        event_gen = response.body_iterator
+        task = asyncio.create_task(event_gen.__anext__())
+        await asyncio.sleep(0.05)
+        task.cancel()
+        # If the finally raised, the task would end with that error instead
+        # of CancelledError.
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        svc.stop_polling.assert_not_awaited()
