@@ -146,6 +146,21 @@ class TestPromote:
         )
         assert resp.status_code in (400, 404, 422)
 
+    def test_promote_invalid_led_color_rejected(self, client):
+        # T11: led_color must be #RRGGBB; "rojo" is rejected with 422 and the
+        # story stays un-promoted (generated dir intact, not in the index).
+        c, sm, generated = client
+        sid = "11111111-1111-1111-1111-111111111111"
+        _seed(generated, sid)
+        resp = c.post(
+            f"/api/generated/{sid}/promote",
+            json={"title": "T", "emoji": "🐉", "led_color": "rojo"},
+        )
+        assert resp.status_code == 422
+        assert (generated / sid).exists()
+        index = json.loads(sm.INDEX_FILE.read_text())
+        assert sid not in index.get("stories", {})
+
     def test_promote_missing_returns_404(self, client):
         c, sm, generated = client
         resp = c.post(

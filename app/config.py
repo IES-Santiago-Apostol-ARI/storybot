@@ -1,20 +1,29 @@
 """Configuration management."""
 
 import json
+import sys
 from pathlib import Path
 
-from pydantic import BaseModel, ConfigDict, field_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from app.services.atomic_io import write_json_atomic
+
+
+def _log_config_event(event: str, **fields: object) -> None:
+    """One JSON line per event to stderr, same format as app/main.py."""
+    print(json.dumps({"event": event, **fields}), file=sys.stderr)
 
 
 class Settings(BaseModel):
     """Application settings."""
 
-    led_count: int = 23  # D-10: wired strip length (within 8–30 spec)
-    led_max_brightness: float = (
-        0.30  # D-09: ~75/255 child-safe baseline (cap applied before gamma)
-    )
+    # 150 lights is what fits the 4096-byte SPI buffer.
+    led_count: int = Field(
+        23, ge=1, le=150
+    )  # D-10: wired strip length (within 8–30 spec)
+    led_max_brightness: float = Field(
+        0.30, ge=0.0, le=1.0
+    )  # D-09: ~75/255 child-safe baseline (cap applied before gamma)
     led_spi_bus: int = (
         0  # D-12: spidev0.0 default; node confirmed after jetson-io in Phase 34
     )
@@ -26,17 +35,27 @@ class Settings(BaseModel):
         # See deploy/led-uat-checklist.md for validation steps.
     )
     led_color_order: str = "GRB"  # D-13: WS2812B standard
-    led_gamma: float = (
-        2.2  # sRGB approx; deterministic LUT (see app.services.led_spi._gamma_lut)
-    )
+    # Gamma < 1 would push real brightness past the child-safe cap (the cap
+    # is applied before gamma), so the floor is 1.0.
+    led_gamma: float = Field(
+        2.2, ge=1.0, le=5.0
+    )  # sRGB approx; deterministic LUT (see app.services.led_spi._gamma_lut)
     # Effect tunables (Phase 33)
-    led_breathe_period_s: float = 4.5  # D-06: ~4-5 s slow calm breath
+    led_breathe_period_s: float = Field(
+        4.5, ge=0.5, le=60.0
+    )  # D-06: ~4-5 s slow calm breath
     led_breathe_trough: float = 0.35  # D-06: dip to ~30-40%, never off
     led_comet_period_s: float = 2.0  # D-08: one full loop
     led_comet_tail: int = 3  # D-08: short fading tail
-    led_idle_color: str = "#1A0F00"  # D-07: warm dim amber idle glow
-    led_error_color: str = "#FF6A00"  # D-09: amber error indication (never red, B~0)
-    led_accum_color: str = "#FFFFFF"  # D-20: neutral parameter-accumulation color
+    led_idle_color: str = Field(
+        "#1A0F00", pattern=r"^#[0-9A-Fa-f]{6}$"
+    )  # D-07: warm dim amber idle glow
+    led_error_color: str = Field(
+        "#FF6A00", pattern=r"^#[0-9A-Fa-f]{6}$"
+    )  # D-09: amber error indication (never red, B~0)
+    led_accum_color: str = Field(
+        "#FFFFFF", pattern=r"^#[0-9A-Fa-f]{6}$"
+    )  # D-20: neutral parameter-accumulation color
     led_boot_wipe_s: float = 1.0  # D-10: boot wipe duration
     led_crossfade_s: float = 0.5  # D-17: default cross-fade duration
     audio_volume: float = 1.0
@@ -46,7 +65,7 @@ class Settings(BaseModel):
     tts_speaker: str = "random"  # "random" | "M" | "F"
     # Piper phoneme-duration multiplier; >1 = slower. 1.2 ≈ 20% slower —
     # the default rate is too fast for ages 3-6.
-    tts_length_scale: float = 1.2
+    tts_length_scale: float = Field(1.2, ge=0.5, le=3.0)
     # Story speaking-speed multiplier on top of tts_length_scale;
     # 1.0 = current speed, >1 faster, <1 slower. Clamped to [0.5, 2.0].
     tts_speed: float = 1.0
@@ -82,7 +101,8 @@ class Settings(BaseModel):
 
     # json_encoders was dropped in the ConfigDict migration: no field is
     # Path-typed and save() serializes via model_dump_json.
-    model_config = ConfigDict(validate_default=True)
+    # allow_inf_nan=False: Python's JSON accepts NaN/Infinity tokens.
+    model_config = ConfigDict(validate_default=True, allow_inf_nan=False)
 
     @field_validator("tts_speed")
     @classmethod
@@ -130,10 +150,42 @@ class ConfigManager:
         if self.config_path.exists():
             try:
                 data = json.loads(self.config_path.read_text())
-                self._settings = Settings(**data)
-            except (json.JSONDecodeError, TypeError):
-                # If config is invalid, use defaults
+            except (OSError, ValueError) as e:
+                # Unreadable file (OSError) or damaged JSON/UTF-8 (ValueError):
+                # fall back to defaults, never raise on file content.
+                _log_config_event(
+                    "config_unreadable", reason=f"{type(e).__name__}: {e}"
+                )
                 self._settings = Settings()
+                return self._settings
+
+            if not isinstance(data, dict):
+                _log_config_event(
+                    "config_unreadable", reason="config is not a JSON object"
+                )
+                self._settings = Settings()
+                return self._settings
+
+            try:
+                self._settings = Settings(**data)
+            except ValidationError as e:
+                # A bad value only affects its own setting: drop the offending
+                # fields (logged with field + reason, never the value) and keep
+                # the rest of the file.
+                bad_fields: set[str] = set()
+                for err in e.errors():
+                    loc = err.get("loc") or ()
+                    if not loc:
+                        continue
+                    field = str(loc[0])
+                    bad_fields.add(field)
+                    _log_config_event(
+                        "config_invalid_value",
+                        field=field,
+                        reason=str(err.get("msg", "")),
+                    )
+                remaining = {k: v for k, v in data.items() if k not in bad_fields}
+                self._settings = Settings(**remaining)
         else:
             self._settings = Settings()
 
