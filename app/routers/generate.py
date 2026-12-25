@@ -30,6 +30,12 @@ GENERATED_DIR = Path("content/generated")
 COVER_CHIME = Path("static/children/assets/chime.wav")
 MAX_GENERATED_STORIES = 5
 
+# T12: the prompt asks for 3-5 paragraphs of 2-4 sentences, so a story is
+# expected around this many sentences; the real total is unknown until the
+# stream ends. The progress bar uses it as the denominator so the bar always
+# advances and never fills before time.
+EXPECTED_STORY_SENTENCES = 12
+
 
 # LED-20 / D-21 (PLAN DECISION): the in-flight generation progress bar fills in
 # a DEFINED NEUTRAL ACCENT — settings.led_accum_color — because during generation
@@ -313,16 +319,18 @@ async def generate_story(request: StoryGenerateRequest, fastapi_request: Request
             )
 
             # LED-20 / D-21 (PLAN DECISION): each audio_ready advances the
-            # per-pixel progress bar with RUNNING-KNOWN-COUNT N (i == n each
-            # step), in the defined neutral accent (settings.led_accum_color
-            # -> _gen_progress_rgb()) because no story led_color exists
-            # mid-stream. The bar self-corrects and ends full on the final
-            # flush. Driven through the engine, the sole writer. None-guarded.
+            # per-pixel progress bar with i = segments done and n = the
+            # expected story length (T12: EXPECTED_STORY_SENTENCES, grown to
+            # i + 1 if the story runs longer), in the defined neutral accent
+            # (settings.led_accum_color -> _gen_progress_rgb()) because no
+            # story led_color exists mid-stream. n >= i + 1 keeps i < n, so
+            # the bar always advances and never fills before time. Driven
+            # through the engine, the sole writer. None-guarded.
             if animator is not None:
                 animator.set_mode(
                     Mode.PROGRESS,
                     i=seg_index,
-                    n=seg_index,
+                    n=max(EXPECTED_STORY_SENTENCES, seg_index + 1),
                     color=_gen_progress_rgb(),
                 )
             # LED-15 / D-09 / D-15: a per-segment synth error drives the
@@ -421,6 +429,13 @@ async def generate_story(request: StoryGenerateRequest, fastapi_request: Request
             if tts_pipeline:
                 async for chunk in _synth_and_events(sentence):
                     yield chunk
+
+        # T12: the story is fully synthesized — switch the engine to the
+        # playback breath so the lights follow the narration. BEFORE the
+        # yield: a kiosk "ended"/"idle" sent on receipt must not be
+        # overwritten afterwards. No segment with audio -> no mode change.
+        if animator is not None and any(s.get("audio") for s in segments):
+            animator.set_mode(Mode.PLAYBACK, color=_gen_progress_rgb())
 
         # Kiosk contract (IMPROVEMENTS.md 1.1): every audio segment has now
         # been emitted. The {"text": None, "done": true} sentinel above CANNOT

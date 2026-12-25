@@ -945,24 +945,22 @@ class TestGenerateLedTriggers:
             )
             assert resp.status_code == 200
 
-            # LED-20: at least one PROGRESS call fired with running-known-count N
-            # (i == n each step, per PLAN DECISION) AND the defined neutral
+            # LED-20: at least one PROGRESS call fired AND the defined neutral
             # accent color (settings.led_accum_color). This is the assertion that
             # makes LED-20's color verifiable (closes the prior "pin it in the
             # test" gap from 33-CONTEXT D-21).
             #
-            # Note: Mode.PROGRESS and Mode.PARAM are IntEnum aliases (both value
-            # 1 by D-13 design — they share the THINKING/param/progress priority
-            # band). The engine dispatches on the integer value; the distinction
-            # between a PARAM call (n_params=) and a PROGRESS call (i=/n=/color=)
-            # is the kwarg signature. Filter on value==Mode.PROGRESS.value AND
-            # the progress kwargs (i, n, color) so this precisely matches the
-            # generate-route progress calls and not a param-accumulation call.
+            # T12: Mode members are distinct (@unique) — PARAM, THINKING and
+            # PROGRESS no longer share a value — so filtering on the enum
+            # identity alone precisely matches the generate-route progress
+            # calls. The bar advances against the EXPECTED story length:
+            # i < n always, and n == EXPECTED_STORY_SENTENCES while the story
+            # stays within the expected size.
             progress_calls = [
                 c
                 for c in animator.set_mode.call_args_list
                 if c.args
-                and c.args[0] == Mode.PROGRESS.value
+                and c.args[0] == Mode.PROGRESS
                 and "i" in c.kwargs
                 and "n" in c.kwargs
                 and "color" in c.kwargs
@@ -973,17 +971,197 @@ class TestGenerateLedTriggers:
             )
 
             # The first progress call must carry the resolved accum color and
-            # running-known-count N (i == n).
+            # the T12 bar geometry: i = segments done, n = expected story
+            # length — i < n always so the bar never fills before time.
             first = progress_calls[0]
             assert first.kwargs.get("color") == expected_color, (
                 f"In-flight progress color must be the defined neutral accent "
                 f"({settings.led_accum_color} -> {expected_color}); "
                 f"got {first.kwargs.get('color')}"
             )
-            assert first.kwargs.get("i") == first.kwargs.get("n"), (
-                f"PLAN DECISION running-known-count N: i must equal n; "
+            assert first.kwargs.get("i") == 1, (
+                f"First segment must report i=1; " f"got i={first.kwargs.get('i')}"
+            )
+            assert first.kwargs.get("n") == 12, (
+                f"n must be EXPECTED_STORY_SENTENCES (12) for a story within "
+                f"the expected size; got n={first.kwargs.get('n')}"
+            )
+            assert first.kwargs.get("i") < first.kwargs.get("n"), (
+                f"The bar must never be full mid-stream; "
                 f"got i={first.kwargs.get('i')}, n={first.kwargs.get('n')}"
             )
+        finally:
+            if original_dir is not None:
+                gen_module.GENERATED_DIR = original_dir
+            else:
+                delattr(gen_module, "GENERATED_DIR")
+            self._detach_animator()
+
+    def test_progress_bar_advances_without_filling(
+        self, client, mock_story_generator, mock_tts_pipeline, tmp_path
+    ):
+        """(*) T12-9: with a multi-sentence story, i grows by one, i < n
+        always and n == 12 while i < 12; with 15 sentences n grows past 12
+        and the bar never fills."""
+        animator = self._attach_animator()
+
+        from app.routers import generate as gen_module
+
+        generated_dir = tmp_path / "content" / "generated"
+        generated_dir.mkdir(parents=True)
+        original_dir = getattr(gen_module, "GENERATED_DIR", None)
+        gen_module.GENERATED_DIR = generated_dir
+
+        try:
+            from app.services.led_animator import Mode
+
+            sentences = " ".join(f"Frase número {k}." for k in range(1, 16))
+            mock_story_generator.generate_story.return_value = _async_gen(
+                [
+                    {"text": sentences, "done": False},
+                    {"text": None, "done": True},
+                ]
+            )
+
+            resp = client.post(
+                "/api/generate/story",
+                json={"parameters": [{"category": "personaje", "value": "dragón"}]},
+            )
+            assert resp.status_code == 200
+
+            progress_calls = [
+                c
+                for c in animator.set_mode.call_args_list
+                if c.args
+                and c.args[0] == Mode.PROGRESS
+                and "i" in c.kwargs
+                and "n" in c.kwargs
+                and "color" in c.kwargs
+            ]
+            assert len(progress_calls) == 15, (
+                f"Expected one PROGRESS call per sentence; "
+                f"got {len(progress_calls)}"
+            )
+            for expected_i, call in enumerate(progress_calls, start=1):
+                i = call.kwargs["i"]
+                n = call.kwargs["n"]
+                assert i == expected_i, "i must grow by one per segment"
+                assert i < n, "the bar must never be full mid-stream"
+                assert n == max(12, i + 1), (
+                    f"n must be EXPECTED_STORY_SENTENCES grown to i + 1; "
+                    f"got i={i}, n={n}"
+                )
+            # n == 12 while i < 12; it grows past 12 for a longer story.
+            assert progress_calls[10].kwargs["n"] == 12  # i=11
+            assert progress_calls[11].kwargs["n"] == 13  # i=12
+            assert progress_calls[-1].kwargs["n"] == 16  # i=15
+        finally:
+            if original_dir is not None:
+                gen_module.GENERATED_DIR = original_dir
+            else:
+                delattr(gen_module, "GENERATED_DIR")
+            self._detach_animator()
+
+    def test_playback_mode_set_before_audio_complete(
+        self, client, mock_story_generator, mock_tts_pipeline, tmp_path
+    ):
+        """(*) T12-10: after the last segment the engine switches to
+        Mode.PLAYBACK BEFORE the audio_complete event goes out, so a kiosk
+        'ended'/'idle' sent on receipt is not overwritten afterwards."""
+        from app.routers import generate as gen_module
+
+        generated_dir = tmp_path / "content" / "generated"
+        generated_dir.mkdir(parents=True)
+        original_dir = getattr(gen_module, "GENERATED_DIR", None)
+        gen_module.GENERATED_DIR = generated_dir
+
+        calls = []
+
+        class _RecordingAnimator:
+            def set_mode(self, mode, **kwargs):
+                calls.append(mode)
+
+        app.state.led_animator = _RecordingAnimator()
+        try:
+            from app.services.led_animator import Mode
+
+            mock_story_generator.generate_story.return_value = _async_gen(
+                [
+                    {"text": "Una frase. ", "done": False},
+                    {"text": None, "done": True},
+                ]
+            )
+
+            playback_before_complete = False
+            with client.stream(
+                "POST",
+                "/api/generate/story",
+                json={"parameters": [{"category": "personaje", "value": "lobo"}]},
+            ) as resp:
+                assert resp.status_code == 200
+                for line in resp.iter_lines():
+                    if line.startswith("data: ") and "audio_complete" in line:
+                        # The engine already switched to PLAYBACK before the
+                        # event went out, and nothing overwrote it after.
+                        assert calls, "expected set_mode calls before audio_complete"
+                        assert calls[-1] == Mode.PLAYBACK, (
+                            "last set_mode before audio_complete must be "
+                            f"PLAYBACK; got {calls}"
+                        )
+                        playback_before_complete = True
+                        break
+            assert playback_before_complete, "audio_complete event never arrived"
+        finally:
+            if original_dir is not None:
+                gen_module.GENERATED_DIR = original_dir
+            else:
+                delattr(gen_module, "GENERATED_DIR")
+            self._detach_animator()
+
+    def test_no_playback_mode_without_audio(
+        self, client, mock_story_generator, mock_tts_pipeline, tmp_path
+    ):
+        """(*) T12-10b: without any segment carrying audio, the mode is
+        NOT switched to Mode.PLAYBACK."""
+        animator = self._attach_animator()
+
+        from app.routers import generate as gen_module
+
+        generated_dir = tmp_path / "content" / "generated"
+        generated_dir.mkdir(parents=True)
+        original_dir = getattr(gen_module, "GENERATED_DIR", None)
+        gen_module.GENERATED_DIR = generated_dir
+
+        try:
+            from app.services.led_animator import Mode
+
+            async def no_audio_synthesize(text, out_dir, index, speaker_id=None):
+                return {
+                    "index": index,
+                    "text": text,
+                    "error": "synth engine not loaded",
+                    "audio": None,
+                }
+
+            mock_tts_pipeline.synthesize_segment = no_audio_synthesize
+
+            mock_story_generator.generate_story.return_value = _async_gen(
+                [
+                    {"text": "Una frase. ", "done": False},
+                    {"text": None, "done": True},
+                ]
+            )
+
+            resp = client.post(
+                "/api/generate/story",
+                json={"parameters": [{"category": "personaje", "value": "lobo"}]},
+            )
+            assert resp.status_code == 200
+
+            assert not any(
+                c.args and c.args[0] == Mode.PLAYBACK
+                for c in animator.set_mode.call_args_list
+            ), "Mode.PLAYBACK must not fire when no segment has audio"
         finally:
             if original_dir is not None:
                 gen_module.GENERATED_DIR = original_dir

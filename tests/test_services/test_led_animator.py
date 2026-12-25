@@ -15,9 +15,12 @@ from unittest.mock import MagicMock
 import pytest
 from fastapi.testclient import TestClient
 
+from app.config import get_settings
 from app.main import app
-from app.services.led_animator import LedAnimator
+from app.services import led_effects
+from app.services.led_animator import LedAnimator, Mode
 from app.services.led_controller import MockLEDService
+from app.services.led_effects import _PARAM_FILL_COLOR
 
 
 class _FakeClock:
@@ -522,3 +525,235 @@ class TestLedAnimatorRainbow:
         ), "_overlay_fn should be None after expiry"
         # Color should return to base
         assert led_animator.get_color() == base_color, "Color should return to base"
+
+
+# ============================================================
+# T12 tests — distinct Mode values, per-mode drawing, and
+# independent rainbow/flash overlay deadlines.
+# ============================================================
+
+
+def _capture_frames(led_animator, monkeypatch):
+    """Record the framebuffer each ``tick_once`` encodes.
+
+    Drawing-level assertions (which pixels light up, in which color) go
+    through the real render path; the encoder is spied on so the frame
+    can be inspected before gamma/cap are applied.
+    """
+    import app.services.led_animator as animator_module
+
+    frames: list[list[tuple[int, int, int]]] = []
+
+    def _spy(frame, **kwargs):
+        frames.append([tuple(px) for px in frame])
+        return b""
+
+    monkeypatch.setattr(animator_module, "encode_ws2812", _spy)
+    return frames
+
+
+class TestLedAnimatorT12Modes:
+    """T12: Mode members are distinct and each mode draws its own frame."""
+
+    def test_mode_has_six_distinct_members(self):
+        """(*) T12-1: Mode has 6 members with distinct values, in priority order."""
+        assert len(Mode) == 6
+        assert len({m.value for m in Mode}) == 6
+        assert [m.name for m in Mode] == [
+            "IDLE",
+            "PARAM",
+            "THINKING",
+            "PROGRESS",
+            "PLAYBACK",
+            "ERROR",
+        ]
+
+    @pytest.mark.asyncio
+    async def test_param_lights_one_led_per_card(
+        self, led_animator, fake_clock, monkeypatch
+    ):
+        """(*) T12-2: PARAM with n_params 1/2/3 lights exactly that many
+        LEDs from pixel 0 — one more light per card."""
+        frames = _capture_frames(led_animator, monkeypatch)
+        count = get_settings().led_count
+        step = get_settings().led_crossfade_s + 0.1
+        for n_params in (1, 2, 3):
+            led_animator.set_mode(Mode.PARAM, n_params=n_params)
+            fake_clock.advance(step)
+            await led_animator.tick_once()
+            frame = frames[-1]
+            assert frame[:n_params] == [_PARAM_FILL_COLOR] * n_params
+            assert frame[n_params:] == [(0, 0, 0)] * (count - n_params)
+
+    @pytest.mark.asyncio
+    async def test_progress_fills_proportional_prefix(
+        self, led_animator, fake_clock, monkeypatch
+    ):
+        """(*) T12-3: PROGRESS 3 of 12 with 23 LEDs lights the first 6
+        pixels in the given color and leaves the rest off."""
+        frames = _capture_frames(led_animator, monkeypatch)
+        count = get_settings().led_count
+        assert count == 23
+        color = (10, 200, 30)
+        led_animator.set_mode(Mode.PROGRESS, i=3, n=12, color=color)
+        fake_clock.advance(get_settings().led_crossfade_s + 0.1)
+        await led_animator.tick_once()
+        frame = frames[-1]
+        filled = 6  # ceil(3 / 12 * 23) = ceil(5.75)
+        assert frame[:filled] == [color] * filled
+        assert frame[filled:] == [(0, 0, 0)] * (count - filled)
+
+    @pytest.mark.asyncio
+    async def test_thinking_draws_comet(self, led_animator, fake_clock, monkeypatch):
+        """T12-4: THINKING draws led_effects.comet(...) at the same clock,
+        distinct from the PARAM and PROGRESS drawings."""
+        frames = _capture_frames(led_animator, monkeypatch)
+        count = get_settings().led_count
+        step = get_settings().led_crossfade_s + 0.1
+
+        led_animator.set_mode(Mode.PARAM, n_params=2)
+        fake_clock.advance(step)
+        await led_animator.tick_once()
+        param_frame = frames[-1]
+
+        led_animator.set_mode(Mode.PROGRESS, i=3, n=12, color=(10, 200, 30))
+        fake_clock.advance(step)
+        await led_animator.tick_once()
+        progress_frame = frames[-1]
+
+        led_animator.set_mode(Mode.THINKING)
+        fake_clock.advance(step)
+        await led_animator.tick_once()
+        thinking_frame = frames[-1]
+
+        assert thinking_frame == led_effects.comet(
+            fake_clock.now, count, led_animator._thinking_color
+        )
+        assert thinking_frame != param_frame
+        assert thinking_frame != progress_frame
+
+    @pytest.mark.asyncio
+    async def test_modes_equal_by_enum_and_text(
+        self, led_animator, fake_clock, monkeypatch
+    ):
+        """(*) T12-5: each mode draws its own drawing by enum AND by text
+        name ("param" / "thinking" / "progress")."""
+        frames = _capture_frames(led_animator, monkeypatch)
+        count = get_settings().led_count
+        step = get_settings().led_crossfade_s + 0.1
+
+        # PARAM and PROGRESS frames are time-independent: enum and text
+        # must produce the identical frame.
+        for enum_mode, text, kwargs in [
+            (Mode.PARAM, "param", {"n_params": 2}),
+            (Mode.PROGRESS, "progress", {"i": 3, "n": 12, "color": (10, 200, 30)}),
+        ]:
+            led_animator.set_mode(enum_mode, **kwargs)
+            fake_clock.advance(step)
+            await led_animator.tick_once()
+            enum_frame = frames[-1]
+
+            led_animator.set_mode(text, **kwargs)
+            fake_clock.advance(step)
+            await led_animator.tick_once()
+            assert frames[-1] == enum_frame, f'"{text}" must draw like {enum_mode.name}'
+
+        # THINKING draws the comet, which advances with the clock: both the
+        # enum and the text must draw comet(...) at their own tick time.
+        led_animator.set_mode(Mode.THINKING)
+        fake_clock.advance(step)
+        await led_animator.tick_once()
+        assert frames[-1] == led_effects.comet(
+            fake_clock.now, count, led_animator._thinking_color
+        )
+
+        led_animator.set_mode("thinking")
+        fake_clock.advance(step)
+        await led_animator.tick_once()
+        assert frames[-1] == led_effects.comet(
+            fake_clock.now, count, led_animator._thinking_color
+        )
+
+
+class TestLedAnimatorT12Overlays:
+    """T12: rainbow and flash keep independent deadlines."""
+
+    @pytest.mark.asyncio
+    async def test_flash_does_not_cut_rainbow_short(self, led_animator, fake_clock):
+        """(*) T12-6: a 200 ms flash at 500 ms does not cut a 1500 ms
+        rainbow short — the rainbow still rules at 1400 ms and the base
+        resumes at 1600 ms."""
+        count = get_settings().led_count
+        await led_animator.set_base(0, 128, 255)
+        await led_animator.tick_once()
+
+        led_animator.rainbow(duration_ms=1500)  # t=0 .. 1.5
+        fake_clock.advance(0.5)
+        led_animator.flash(255, 0, 0, ms=200)  # t=0.5 .. 0.7
+
+        # At 1.4 s the rainbow is still active (the flash ended at 0.7 s).
+        fake_clock.advance(0.9)
+        await led_animator.tick_once()
+        assert led_animator.get_color() == led_effects.rainbow(1.4, count)[0]
+        assert led_animator._overlay_fn is not None
+
+        # At 1.6 s the rainbow expired on ITS deadline -> base resumes.
+        fake_clock.advance(0.2)
+        await led_animator.tick_once()
+        assert led_animator.get_color() == (0, 128, 255)
+        assert led_animator._overlay_fn is None
+
+    @pytest.mark.asyncio
+    async def test_longer_flash_shows_after_rainbow_expires(
+        self, led_animator, fake_clock
+    ):
+        """(*) T12-7: a flash starting at 1.4 s lasting 400 ms — at 1.6 s
+        the flash is visible (the rainbow expired at 1.5 s), and at 1.9 s
+        the base is back."""
+        await led_animator.set_base(0, 128, 255)
+        await led_animator.tick_once()
+
+        led_animator.rainbow(duration_ms=1500)  # t=0 .. 1.5
+        fake_clock.advance(1.4)
+        led_animator.flash(255, 0, 0, ms=400)  # t=1.4 .. 1.8
+
+        # At 1.6 s the rainbow expired on its deadline but the flash still
+        # runs: the flash shows with its remaining time.
+        fake_clock.advance(0.2)
+        await led_animator.tick_once()
+        assert led_animator.get_color() == (255, 0, 0)
+        assert led_animator._overlay_fn is None  # cleared on ITS deadline
+        assert led_animator._overlay is not None
+
+        # At 1.9 s the flash expired too -> base.
+        fake_clock.advance(0.3)
+        await led_animator.tick_once()
+        assert led_animator.get_color() == (0, 128, 255)
+
+    @pytest.mark.asyncio
+    async def test_flash_alone_and_rainbow_alone_keep_their_durations(
+        self, led_animator, fake_clock
+    ):
+        """T12-8: flash alone and rainbow alone last exactly their duration."""
+        count = get_settings().led_count
+        await led_animator.set_base(0, 128, 255)
+        await led_animator.tick_once()
+
+        # Flash alone: 200 ms.
+        led_animator.flash(255, 0, 0, ms=200)  # t=0 .. 0.2
+        fake_clock.advance(0.1)
+        await led_animator.tick_once()
+        assert led_animator.get_color() == (255, 0, 0)
+        fake_clock.advance(0.15)  # t=0.25 > 0.2
+        await led_animator.tick_once()
+        assert led_animator.get_color() == (0, 128, 255)
+
+        # Rainbow alone: 500 ms (started at t=0.25).
+        led_animator.rainbow(duration_ms=500)  # t=0.25 .. 0.75
+        fake_clock.advance(0.1)  # t=0.35, elapsed 0.1
+        await led_animator.tick_once()
+        assert led_animator.get_color() == led_effects.rainbow(0.1, count)[0]
+        fake_clock.advance(0.5)  # t=0.85 > 0.75
+        await led_animator.tick_once()
+        assert led_animator.get_color() == (0, 128, 255)
+        assert led_animator._overlay_fn is None

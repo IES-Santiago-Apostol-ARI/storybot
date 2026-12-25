@@ -15,8 +15,8 @@ Two-slot preempt/restore model (D-07 / D-08 / D-10):
 - One persistent **base** slot rendered by the current ``Mode`` (Phase 33 D-13).
 - One optional **transient overlay** (latest-wins, no queue); flashes are routed
   through a <=3/sec rate-limit gate (D-19, LED-23) at the top of ``flash``.
-- ``_active_color()`` returns the overlay while ``now() < _overlay_until`` and
-  auto-clears it on the next tick after expiry, resuming the base.
+- ``_active_color()`` returns the overlay until its own deadline (flash:
+  ``_overlay_until``; rainbow: ``_overlay_fn_until``), then resumes the base.
 - ``set_base`` updates the base slot *silently underneath* an active flash; the
   flash keeps playing and restores to the **new** base when it ends (D-10).
 
@@ -45,7 +45,7 @@ import json
 import sys
 import time
 from collections.abc import Callable
-from enum import IntEnum
+from enum import IntEnum, unique
 
 from app.config import get_settings
 from app.services import led_effects
@@ -58,10 +58,13 @@ def _log_event(event: str, **kwargs: object) -> None:
     print(json.dumps({"event": event, **kwargs}), file=sys.stderr)
 
 
+@unique
 class Mode(IntEnum):
     """Priority-ordered base modes (D-13). Value == priority.
 
-    IDLE < PARAM = THINKING = PROGRESS < PLAYBACK < ERROR.
+    IDLE < PARAM < THINKING < PROGRESS < PLAYBACK < ERROR, each with a
+    DISTINCT value (T12: PARAM, THINKING and PROGRESS used to share value 1
+    and collapsed into one another under ``@unique``-less IntEnum aliasing).
     The engine holds exactly one active base mode at a time (form 1,
     single-active-mode per RESEARCH A1); error's auto-fade lifecycle (D-16)
     handles "settle back to idle." Pause is NOT a mode — it is the ``_paused``
@@ -70,10 +73,10 @@ class Mode(IntEnum):
 
     IDLE = 0
     PARAM = 1  # parameter accumulation (D-20 / LED-19), superseded by PLAYBACK
-    THINKING = 1
-    PROGRESS = 1
-    PLAYBACK = 2
-    ERROR = 3  # highest base priority — overrides everything (D-15)
+    THINKING = 2  # generation thinking comet (LED-17)
+    PROGRESS = 3  # generation progress bar (LED-20)
+    PLAYBACK = 4  # story playback breathing (D-12)
+    ERROR = 5  # highest base priority — overrides everything (D-15)
 
 
 # String state names accepted by set_mode (D-02 semantic states + internal).
@@ -143,6 +146,10 @@ class LedAnimator:
         )
         self._overlay_started_at: float = 0.0
         self._overlay_until: float = 0.0
+        # T12: the rainbow overlay-fn carries its OWN deadline so a flash
+        # (``_overlay_until``) can neither cut it short nor be cut short by
+        # it; each overlay clears when ITS deadline passes.
+        self._overlay_fn_until: float = 0.0
         # D-06 dirty-check cache (value-equality on encoded bytes).
         self._last_written: bytes | None = None
         # Last representative base color (first pixel of the last base frame);
@@ -212,9 +219,9 @@ class LedAnimator:
     def flash(self, r: int, g: int, b: int, ms: int) -> None:
         """Clamp + assign a transient overlay for ``ms`` milliseconds.
 
-        D-09 / D-10: replaces any active overlay immediately (latest-wins, no
-        queue); preempts the base on the next tick (D-08) and auto-restores to
-        the base when it expires.
+        D-09 / D-10: replaces any active flash immediately (latest-wins, no
+        queue; an active rainbow keeps preference); preempts the base on the
+        next tick (D-08) and auto-restores to the base when it expires.
 
         D-19 / LED-23: <=3 flashes/sec rate-limit gate at the TOP of this
         method. A second flash requested less than ~333 ms after the previous
@@ -238,10 +245,15 @@ class LedAnimator:
 
     def rainbow(self, duration_ms: int = 1500) -> None:
         """One-shot rainbow hue cycle (ANIM-01/ANIM-02). Modeled on flash(): sets a
-        transient overlay render-fn + expiry; auto-returns to the base mode."""
+        transient overlay render-fn + expiry; auto-returns to the base mode.
+
+        T12: the expiry lives in ``_overlay_fn_until`` (NOT ``_overlay_until``,
+        which belongs to flashes alone) so the two overlays keep independent
+        deadlines.
+        """
         self._overlay_fn = led_effects.rainbow
         self._overlay_started_at = self._now()
-        self._overlay_until = self._now() + duration_ms / 1000.0
+        self._overlay_fn_until = self._now() + duration_ms / 1000.0
 
     def set_mode(
         self,
@@ -381,18 +393,23 @@ class LedAnimator:
         ``asyncio.to_thread`` (D-01, LED-07).
         """
         now = self._now()
-        if self._overlay_fn is not None and now < self._overlay_until:
-            # Rainbow overlay-fn renders a per-pixel hue cycle
+        # T12: each overlay clears on ITS OWN deadline — the rainbow on
+        # ``_overlay_fn_until``, the flash on ``_overlay_until``.
+        if self._overlay_fn is not None and now >= self._overlay_fn_until:
+            self._overlay_fn = None
+        if self._overlay is not None and now >= self._overlay_until:
+            self._overlay = None
+        if self._overlay_fn is not None:
+            # Rainbow overlay-fn renders a per-pixel hue cycle; it keeps
+            # preference over a flash while it lasts.
             frame = self._overlay_fn(
                 now - self._overlay_started_at, get_settings().led_count
             )
-        elif self._overlay is not None and now < self._overlay_until:
+        elif self._overlay is not None:
             # D-11: flashes stay solid (no per-pixel / cross-fade).
             frame = [self._overlay] * get_settings().led_count
         else:
-            # Auto-restore: clear expired overlay, resume base
-            self._overlay = None
-            self._overlay_fn = None
+            # Auto-restore: resume base
             frame = self._render_base(now, get_settings().led_count)
         # Encode on the loop (pure CPU, microseconds for 23 px).
         encoded = encode_ws2812(
@@ -445,24 +462,30 @@ class LedAnimator:
     def _active_color(self) -> tuple[int, int, int]:
         """Overlay-while-active else the representative base color.
 
-        D-07 / D-08: overlay wins until ``_overlay_until``; once expired the
+        D-07 / D-08: overlay wins until its deadline; once expired the
         overlay is cleared on this call so the base resumes on the next tick.
 
         Phase 33: the representative base color is the first pixel of the last
         rendered base framebuffer (cached in ``_last_base_color``), so observers
         see the live mode color (breathing, beacon, etc.) rather than a stale
         ``_base`` tuple.
+
+        T12: the rainbow (``_overlay_fn_until``) and the flash
+        (``_overlay_until``) carry independent deadlines; each is cleared when
+        ITS deadline passes, and the rainbow keeps preference while it lasts.
         """
-        if self._overlay_fn is not None and self._now() < self._overlay_until:
+        now = self._now()
+        if self._overlay_fn is not None and now >= self._overlay_fn_until:
+            self._overlay_fn = None
+        if self._overlay is not None and now >= self._overlay_until:
+            self._overlay = None
+        if self._overlay_fn is not None:
             frame = self._overlay_fn(
-                self._now() - self._overlay_started_at, get_settings().led_count
+                now - self._overlay_started_at, get_settings().led_count
             )
             return frame[0] if frame else (0, 0, 0)
         if self._overlay is not None:
-            if self._now() < self._overlay_until:
-                return self._overlay
-            # Auto-restore: clear the expired overlay.
-            self._overlay = None
+            return self._overlay
         return self._last_base_color
 
     def _render_base(self, now: float, count: int) -> list[tuple[int, int, int]]:
