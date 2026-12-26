@@ -104,16 +104,18 @@ fi
 # ── Step 2: Create ~/sd-cover directory ─────────────────────────────────────
 echo ""
 echo "Step 2: Create $SD_DIR"
-if [[ -d "$SD_DIR" ]]; then
-  echo "  ↷ $SD_DIR exists."
-else
-  mkdir -p "$MODELS_DIR"
-  echo "  ✓ Created $SD_DIR and $MODELS_DIR."
-fi
+mkdir -p "$MODELS_DIR"
+echo "  ✓ $SD_DIR and $MODELS_DIR ready."
 
 # ── Step 3: Create isolated venv ────────────────────────────────────────────
 echo ""
 echo "Step 3: Python $PY_VERSION venv at $VENV_DIR"
+# A venv left half-created by an interrupted run has no working Python: drop
+# it and start over.
+if [[ -d "$VENV_DIR" ]] && ! "$VENV_DIR/bin/python" -c '' &>/dev/null; then
+  echo "  ⚠  $VENV_DIR has no working Python — recreating it."
+  rm -rf "$VENV_DIR"
+fi
 if [[ -d "$VENV_DIR" ]]; then
   echo "  ↷ $VENV_DIR exists."
 else
@@ -234,7 +236,7 @@ else
       echo "  ↷ torchvision built from source detected. Skipping rebuild."
     else
       echo "  Installing build dependencies..."
-      sudo apt-get install -y libjpeg-dev zlib1g-dev libpython3-dev libopenblas-dev \
+      sudo apt-get install -y --no-upgrade libjpeg-dev zlib1g-dev libpython3-dev libopenblas-dev \
         libpng-dev libavcodec-dev libavformat-dev libswscale-dev
 
       echo "  Building torchvision 0.20.0 from source (10–20 min on Jetson)..."
@@ -283,7 +285,25 @@ echo "  ✓ Versions recorded."
 # ── Step 5: Download SD 1.5 ─────────────────────────────────────────────────
 echo ""
 echo "Step 5: Download Stable Diffusion 1.5"
-if [[ -f "$SD_MODEL/model_index.json" && -f "$SD_MODEL/unet/diffusion_pytorch_model.safetensors" ]]; then
+# Complete = EVERY file the pipeline loads exists and is non-empty. Checking
+# only two files accepted half-downloaded models as good.
+sd_model_complete() {
+  local rel
+  for rel in \
+    "model_index.json" \
+    "scheduler/scheduler_config.json" \
+    "tokenizer/vocab.json" \
+    "tokenizer/merges.txt" \
+    "text_encoder/config.json" \
+    "text_encoder/model.safetensors" \
+    "unet/config.json" \
+    "unet/diffusion_pytorch_model.safetensors" \
+    "vae/config.json" \
+    "vae/diffusion_pytorch_model.safetensors"; do
+    [[ -s "$SD_MODEL/$rel" ]] || return 1
+  done
+}
+if sd_model_complete; then
   echo "  ↷ $SD_MODEL exists with model weights."
 else
   # Only the diffusers-format files the pipeline loads: the full repo also
@@ -302,7 +322,9 @@ fi
 # ── Step 6: Download LCM LoRA ───────────────────────────────────────────────
 echo ""
 echo "Step 6: Download LCM LoRA for SD 1.5"
-if [[ -d "$LCM_LORA" ]]; then
+# The weights file must exist and be non-empty: an empty folder (interrupted
+# download) is not enough.
+if [[ -s "$LCM_LORA/pytorch_lora_weights.safetensors" ]]; then
   echo "  ↷ $LCM_LORA exists."
 else
   echo "  ✓ Downloading latent-consistency/lcm-lora-sdv1-5..."

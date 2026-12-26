@@ -66,17 +66,18 @@ class TestEnvFileWrite:
 
     def test_env_file_write_ai_enabled(self, script_text):
         """Script writes STORYBOT_AI to .env with the AI-enabled value (1)."""
-        # The script writes STORYBOT_AI=$AI_VALUE, where AI_VALUE is 1 in AI mode.
+        # T22a: the write goes through set_env_var (safe append/replace),
+        # where AI_VALUE is 1 in AI mode.
         assert (
-            "STORYBOT_AI=$AI_VALUE" in script_text
-        ), "Missing STORYBOT_AI=$AI_VALUE write to .env"
+            'set_env_var STORYBOT_AI "$AI_VALUE"' in script_text
+        ), "Missing set_env_var STORYBOT_AI write to .env"
         assert "AI_VALUE=1" in script_text, "Missing AI_VALUE=1 (AI-enabled)"
 
     def test_env_file_write_ai_disabled(self, script_text):
         """Script writes STORYBOT_AI to .env with the AI-disabled value (0)."""
         assert (
-            "STORYBOT_AI=$AI_VALUE" in script_text
-        ), "Missing STORYBOT_AI=$AI_VALUE write to .env"
+            'set_env_var STORYBOT_AI "$AI_VALUE"' in script_text
+        ), "Missing set_env_var STORYBOT_AI write to .env"
         assert "AI_VALUE=0" in script_text, "Missing AI_VALUE=0 (AI-disabled)"
 
     def test_env_file_chown(self, script_text):
@@ -156,7 +157,7 @@ class TestDetectionOrder:
     def test_env_write_after_detection(self, script_text):
         """STORYBOT_AI= write appears after AI_MODE assignment."""
         ai_mode_pos = script_text.find("AI_MODE=")
-        env_write_pos = script_text.find("STORYBOT_AI=")
+        env_write_pos = script_text.find("set_env_var STORYBOT_AI")
         assert ai_mode_pos > 0, "AI_MODE assignment not found"
         assert env_write_pos > 0, "STORYBOT_AI= write not found"
         assert env_write_pos > ai_mode_pos, (
@@ -578,7 +579,9 @@ class TestLlamaAndWhisperSteps:
 
     def test_build_tools_and_ffmpeg_installed(self):
         text = Path("deploy/install.sh").read_text()
-        assert "apt-get install -y git cmake ffmpeg" in text
+        # T22a: repo packages are installed with --no-upgrade so re-running
+        # the installer never bumps package versions.
+        assert "apt-get install -y --no-upgrade git cmake ffmpeg" in text
 
     def test_llama_script_prefers_explicit_target_user(self):
         """Under install.sh, $SUDO_USER is whoever typed sudo, not the service user."""

@@ -95,18 +95,35 @@ else
     echo "     sudo swapon $SWAPFILE"
     echo "     echo '$SWAPFILE none swap sw 0 0' | sudo tee -a /etc/fstab"
   else
+    # A file that exists but carries no swap signature (e.g. an interrupted
+    # mkswap) can never be activated: recreate it from scratch.
+    if [[ -f "$SWAPFILE" ]] && ! swaplabel "$SWAPFILE" &>/dev/null; then
+      echo "  ⚠  $SWAPFILE exists but is not a swap file — recreating it."
+      rm -f "$SWAPFILE"
+    fi
     if [[ ! -f "$SWAPFILE" ]]; then
-      fallocate -l 8G "$SWAPFILE"
-      chmod 600 "$SWAPFILE"
-      mkswap "$SWAPFILE"
+      rm -f "$SWAPFILE.new"
+      fallocate -l 8G "$SWAPFILE.new"
+      chmod 600 "$SWAPFILE.new"
+      mkswap "$SWAPFILE.new"
+      mv "$SWAPFILE.new" "$SWAPFILE"
     fi
     if ! swapon --show | grep -q "$SWAPFILE"; then
       swapon "$SWAPFILE"
     fi
-    if ! grep -q "$SWAPFILE" /etc/fstab; then
-      echo "$SWAPFILE none swap sw 0 0" >> /etc/fstab
-    fi
     echo "  ✓ Swapfile created and activated."
+  fi
+fi
+# The fstab entry is checked on EVERY root run, even when the swap is already
+# active: an interrupted run could have swapon'd without ever adding the line.
+if [[ "$(id -u)" -eq 0 ]]; then
+  if ! grep -q "^[^#]*$SWAPFILE" /etc/fstab 2>/dev/null; then
+    # Add the trailing newline only when actually appending: if the entry is
+    # already there, fstab must stay byte-identical.
+    if [[ -s /etc/fstab && "$(tail -c1 /etc/fstab)" != "" ]]; then
+      echo "" >> /etc/fstab
+    fi
+    echo "$SWAPFILE none swap sw 0 0" >> /etc/fstab
   fi
 fi
 
@@ -125,35 +142,94 @@ fi
 echo ""
 echo "Step 4: llama.cpp source"
 CLONE_NEW=false
+SERVER_BIN="$LLAMA_DIR/build/bin/llama-server"
+
+# "Already built" = the binary exists and its --help mentions --port. The help
+# text is captured into a variable: piping it into `grep -q` dies with SIGPIPE
+# under `set -o pipefail` once the help grows past the pipe buffer. It runs as
+# the target user: the binary is theirs and needs their LD_LIBRARY_PATH.
+server_help_text() {
+  as_user "$SERVER_BIN" --help 2>&1 || true
+}
+server_help() {
+  [[ -x "$SERVER_BIN" ]] || return 1
+  local help
+  help="$(server_help_text)"
+  [[ "$help" == *--port* ]]
+}
+
+clone_fresh() {
+  rm -rf "$LLAMA_DIR.tmp"
+  as_user git clone https://github.com/ggml-org/llama.cpp.git "$LLAMA_DIR.tmp"
+  as_user git -C "$LLAMA_DIR.tmp" checkout --quiet "$LLAMA_COMMIT"
+  mv "$LLAMA_DIR.tmp" "$LLAMA_DIR"
+  CLONE_NEW=true
+}
+
+move_aside_broken() {
+  rm -rf "$LLAMA_DIR.broken"
+  mv "$LLAMA_DIR" "$LLAMA_DIR.broken"
+}
+
 if [[ -d "$LLAMA_DIR/.git" ]]; then
-  echo "  ↷ $LLAMA_DIR exists. Skipping pull (run 'git pull' manually if needed)."
+  if server_help; then
+    # May be a version someone updated by hand: leave it alone.
+    echo "  ↷ $LLAMA_DIR exists with a working llama-server — leaving it untouched."
+  elif ! as_user git -C "$LLAMA_DIR" rev-parse --verify 'HEAD^{commit}' &>/dev/null; then
+    echo "  ⚠  $LLAMA_DIR is a broken clone — moving it aside and re-cloning."
+    move_aside_broken
+    clone_fresh
+  else
+    current_commit="$(as_user git -C "$LLAMA_DIR" rev-parse HEAD 2>/dev/null || echo "")"
+    if [[ "$current_commit" != "$LLAMA_COMMIT" ]]; then
+      echo "  ↷ HEAD is not the pinned commit — checking out $LLAMA_COMMIT."
+      if ! as_user git -C "$LLAMA_DIR" checkout --quiet "$LLAMA_COMMIT"; then
+        echo "  ⚠  checkout failed — continuing with the current checkout."
+      fi
+    else
+      echo "  ↷ $LLAMA_DIR exists at the pinned commit."
+    fi
+  fi
+elif [[ -d "$LLAMA_DIR" ]]; then
+  echo "  ⚠  $LLAMA_DIR exists without .git — moving it aside and re-cloning."
+  move_aside_broken
+  clone_fresh
 else
   echo "  ✓ Cloning llama.cpp..."
-  as_user git clone https://github.com/ggml-org/llama.cpp.git "$LLAMA_DIR"
-  as_user git -C "$LLAMA_DIR" checkout --quiet "$LLAMA_COMMIT"
-  CLONE_NEW=true
+  clone_fresh
+fi
+
+# A moved-aside clone may hold the downloaded model. A fresh llama.cpp clone
+# ships its own models/ dir, so move back only the Qwen subdir, never clobber.
+if [[ -d "$LLAMA_DIR.broken/models/Qwen3.5-4B-GGUF" ]] &&
+   [[ ! -e "$LLAMA_DIR/models/Qwen3.5-4B-GGUF" ]]; then
+  mkdir -p "$LLAMA_DIR/models"
+  mv "$LLAMA_DIR.broken/models/Qwen3.5-4B-GGUF" "$LLAMA_DIR/models/"
+  echo "  ✓ Moved the Qwen model dir from the old clone into the fresh one."
 fi
 
 # ── Step 5: Build with CUDA ─────────────────────────────────────────────────
 echo ""
 echo "Step 5: Build llama.cpp with CUDA"
-SERVER_BIN="$LLAMA_DIR/build/bin/llama-server"
 NEED_BUILD=true
 
 if [[ "$REBUILD" == "true" ]]; then
   echo "  ⚠  Forced rebuild (--rebuild passed)."
-  NEED_BUILD=true
-elif [[ -x "$SERVER_BIN" ]]; then
-  echo "  ↷ $SERVER_BIN exists. Skipping build."
+elif server_help; then
+  echo "  ↷ $SERVER_BIN works. Skipping build."
   NEED_BUILD=false
 elif [[ "$CLONE_NEW" == "true" ]]; then
   echo "  ↷ Fresh clone detected — building."
-  NEED_BUILD=true
 else
-  echo "  ⚠  $SERVER_BIN not found — building."
+  echo "  ⚠  $SERVER_BIN missing or not working — building."
 fi
 
 if [[ "$NEED_BUILD" == "true" ]]; then
+  if [[ -e "$SERVER_BIN" ]] && ! server_help; then
+    # make sees an existing binary as up to date and does not relink it: a
+    # broken one must be deleted before building.
+    rm -f "$SERVER_BIN"
+  fi
   echo "  ✓ Building (cmake + make)..."
  # cmake -B "$LLAMA_DIR/build" -S "$LLAMA_DIR" -DGGML_CUDA=ON -DCMAKE_BUILD_TYPE=Release
   as_user cmake -B "$LLAMA_DIR/build" -S "$LLAMA_DIR" -DGGML_CUDA=ON -DCMAKE_BUILD_TYPE=Release -DLLAMA_BUILD_TESTS=OFF  -DLLAMA_BUILD_EXAMPLES=OFF -DCMAKE_CUDA_ARCHITECTURES=87 -DCMAKE_CUDA_STANDARD=17
@@ -172,6 +248,7 @@ if [[ -f "$MODEL_PATH" ]]; then
     echo "  ↷ $MODEL_PATH exists ($(($SIZE / 1024 / 1024)) MB). Skipping download."
   else
     echo "  ⚠  File exists but seems too small ($(($SIZE / 1024 / 1024)) MB). Re-downloading..."
+    rm -f "$MODEL_PATH"
     as_user uvx --from huggingface_hub hf download unsloth/Qwen3.5-4B-GGUF "$MODEL_FILE" --local-dir "$MODEL_DIR"
     echo "  ✓ Download complete."
   fi
@@ -192,9 +269,11 @@ elif [[ ! -f "$SERVICE_FILE" ]]; then
   echo "  ⚠  $SERVICE_FILE not found — unit not installed."
 else
   # Substitute the template placeholders for the target user / home directory,
-  # and pick the no-mmap spelling the built binary understands.
+  # and pick the no-mmap spelling the built binary understands. The help text
+  # comes from the same shared function as the build check.
   NO_MMAP_FLAG="--no-mmap"
-  if as_user "$SERVER_BIN" --help 2>&1 | grep -q -- "--load-mode"; then
+  SERVER_HELP="$(server_help_text)"
+  if [[ "$SERVER_HELP" == *--load-mode* ]]; then
     NO_MMAP_FLAG="--load-mode none"
   fi
   UNIT_TMP="$(mktemp)"

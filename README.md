@@ -352,6 +352,10 @@ Además de lo común, en modo IA el script:
 
 Estos pasos son idempotentes (se pueden repetir) y, si alguno falla, el
 instalador avisa y continúa. Con `--dev` se omiten las descargas y compilaciones.
+Repetir el instalador es seguro: conserva el modo elegido (`--ai` / `--no-ai` /
+`--dev` se recuerdan en `.env` y se cambian volviéndolos a pasar; `--no-dev`
+vuelve a las descargas) y termina lo que quedó a medias (descargas cortadas,
+compilaciones o instalaciones de paquetes interrumpidas).
 
 #### Instalación sin Jetson (solo cuentos, `STORYBOT_AI=0`)
 

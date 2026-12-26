@@ -12,10 +12,11 @@
 # its location from this script's path.
 #
 # Usage:
-#   sudo bash deploy/install.sh [--dev] [--ai|--no-ai]
+#   sudo bash deploy/install.sh [--dev|--no-dev] [--ai|--no-ai]
 #
 # Options:
-#   --dev      Skip model downloads (for development/testing)
+#   --dev      Skip model downloads (for development/testing); remembered
+#   --no-dev   Resume model downloads (clears the remembered dev mode)
 #   --ai       Force AI mode (LLM + TTS + SD covers)
 #   --no-ai    Force stories-only mode (no AI services)
 #
@@ -40,7 +41,21 @@ INSTALL_USER="${INSTALL_USER//\"/}"
 INSTALL_USER="${INSTALL_USER//\'/}"
 INSTALL_USER="$(echo -n "$INSTALL_USER" | xargs)"
 
+# Read a variable saved in .env by a previous run (last line wins, quotes and
+# surrounding whitespace stripped, like INSTALL_USER). Any value the caller
+# does not understand is simply reported as empty.
+read_env_var() {
+    local value
+    value="$(grep -E "^$1=" "$ENV_FILE" 2>/dev/null | tail -n1 | cut -d= -f2-)"
+    value="${value//\"/}"
+    value="${value//\'/}"
+    echo -n "$value" | xargs
+}
+SAVED_AI="$(read_env_var STORYBOT_AI)"
+SAVED_DEV="$(read_env_var INSTALL_DEV)"
+
 DEV_MODE=false
+DEV_FLAG=""
 AI_FLAG=""
 REBOOT_REQUIRED=0
 
@@ -48,7 +63,11 @@ REBOOT_REQUIRED=0
 while [[ $# -gt 0 ]]; do
     case $1 in
         --dev)
-            DEV_MODE=true
+            DEV_FLAG="force-on"
+            shift
+            ;;
+        --no-dev)
+            DEV_FLAG="force-off"
             shift
             ;;
         --ai)
@@ -92,6 +111,10 @@ if [[ "$AI_FLAG" == "force-on" ]]; then
     AI_MODE=true
 elif [[ "$AI_FLAG" == "force-off" ]]; then
     AI_MODE=false
+elif [[ "$SAVED_AI" == "0" || "$SAVED_AI" == "1" ]]; then
+    # Keep the mode chosen in a previous run; --ai / --no-ai override it.
+    if [[ "$SAVED_AI" == "1" ]]; then AI_MODE=true; else AI_MODE=false; fi
+    echo "Keeping AI mode $SAVED_AI saved in .env (change it with --ai / --no-ai)"
 else
     # Auto-detect: probe for NVIDIA GPU
     if command -v nvidia-smi &>/dev/null && nvidia-smi &>/dev/null; then
@@ -103,6 +126,17 @@ else
     fi
 fi
 
+# Dev mode: --dev / --no-dev win; otherwise keep the saved value; default off.
+if [[ "$DEV_FLAG" == "force-on" ]]; then
+    DEV_MODE=true
+elif [[ "$DEV_FLAG" == "force-off" ]]; then
+    DEV_MODE=false
+elif [[ "$SAVED_DEV" == "0" || "$SAVED_DEV" == "1" ]]; then
+    if [[ "$SAVED_DEV" == "1" ]]; then DEV_MODE=true; else DEV_MODE=false; fi
+else
+    DEV_MODE=false
+fi
+
 echo "================================================"
 echo "StoryBot Installation Script"
 echo "================================================"
@@ -112,24 +146,53 @@ echo "Dev mode: $DEV_MODE"
 echo "AI mode: $AI_MODE"
 echo ""
 
-# Write AI mode to .env file, preserving INSTALL_USER (and any other vars).
+# Write AI mode and dev mode to .env, preserving INSTALL_USER (and any other
+# vars). set_env_var replaces the key in place, or appends it — adding a
+# newline first when the file does not end with one, so an INSTALL_USER=ari
+# line without trailing newline never becomes INSTALL_USER=ariSTORYBOT_AI=0.
+set_env_var() {
+    local key="$1" value="$2"
+    if grep -qE "^${key}=" "$ENV_FILE" 2>/dev/null; then
+        sed -i "s|^${key}=.*|${key}=${value}|" "$ENV_FILE"
+    else
+        if [[ -s "$ENV_FILE" && "$(tail -c1 "$ENV_FILE")" != "" ]]; then
+            echo "" >> "$ENV_FILE"
+        fi
+        echo "${key}=${value}" >> "$ENV_FILE"
+    fi
+}
+
 if [[ "$AI_MODE" == true ]]; then
     AI_VALUE=1
 else
     AI_VALUE=0
 fi
-if grep -qE '^STORYBOT_AI=' "$ENV_FILE"; then
-    sed -i "s/^STORYBOT_AI=.*/STORYBOT_AI=$AI_VALUE/" "$ENV_FILE"
-else
-    echo "STORYBOT_AI=$AI_VALUE" >> "$ENV_FILE"
+set_env_var STORYBOT_AI "$AI_VALUE"
+
+# Only record the dev mode when --dev / --no-dev was actually used.
+if [[ -n "$DEV_FLAG" ]]; then
+    if [[ "$DEV_MODE" == true ]]; then
+        DEV_VALUE=1
+    else
+        DEV_VALUE=0
+    fi
+    set_env_var INSTALL_DEV "$DEV_VALUE"
 fi
 chown "$INSTALL_USER:$INSTALL_USER" "$ENV_FILE"
 
 # Step 1: Install system dependencies
 echo ""
 echo "Step 1: Installing system dependencies..."
+# Finish any package install interrupted by a power cut, or apt refuses to run.
+dpkg --configure -a || echo -e "${YELLOW}Some packages could not be configured — continuing${NC}"
+# A damaged Mozilla key (download cut by an older installer) makes every
+# apt-get update fail, so Step 9 would never get to download it again.
+MOZKEY=/etc/apt/keyrings/packages.mozilla.org.asc
+if [[ -e "$MOZKEY" ]] && ! grep -q 'END PGP PUBLIC KEY BLOCK' "$MOZKEY"; then
+    rm -f "$MOZKEY" /etc/apt/sources.list.d/mozilla.list
+fi
 apt-get update
-apt-get install -y curl nginx unclutter pcscd pcsc-tools libccid libpcsclite-dev swig uhubctl avahi-daemon avahi-utils
+apt-get install -y --no-upgrade curl nginx unclutter pcscd pcsc-tools libccid libpcsclite-dev swig uhubctl avahi-daemon avahi-utils
 
 # libccid < 1.6.2 gives the ACR122U only 100 ms to answer its first
 # GetSlotStatus; the reader can take up to 1 s, so pcscd fails to add it with
@@ -164,19 +227,19 @@ if dpkg --compare-versions "$(dpkg-query -W -f='${Version}' libccid)" lt "$LIBCC
 fi
 # spidev (LED strip) and pyscard (NFC) ship as source only on aarch64, so the
 # plain `uv sync` in Step 2 needs a compiler and the Python headers.
-apt-get install -y build-essential python3-dev
+apt-get install -y --no-upgrade build-essential python3-dev
 # git + cmake build llama.cpp and whisper.cpp (Steps 3c/3d); ffmpeg converts
 # uploaded audio to WAV for transcription.
-apt-get install -y git cmake ffmpeg
+apt-get install -y --no-upgrade git cmake ffmpeg
 
 # AI-specific: NVIDIA JetPack (GPU drivers + CUDA + TensorRT + cuDNN)
 if [[ "$AI_MODE" == true ]]; then
-    apt-get install -y nvidia-jetpack
+    apt-get install -y --no-upgrade nvidia-jetpack
 else
     echo -e "${YELLOW}Skipping nvidia-jetpack (stories-only mode)${NC}"
 fi
 # audio bluetooth:
-apt-get -y  install pipewire pipewire-pulse pulseaudio-utils wireplumber libspa-0.2-bluetooth bluez bluez-tools cmake libasound2-dev
+apt-get -y --no-upgrade install pipewire pipewire-pulse pulseaudio-utils wireplumber libspa-0.2-bluetooth bluez bluez-tools cmake libasound2-dev
 
 # Audio: configure pipewire in the install user's session, not root's.
 # `systemctl --user` needs the target user's DBus session — run via sudo -u
@@ -475,13 +538,24 @@ echo ""
 echo "Step 2: Installing Python dependencies..."
 cd "$INSTALL_DIR"
 
-# Check for uv
-if ! sudo -u "$INSTALL_USER" bash -c 'command -v uv' &>/dev/null; then
+# Check for uv at the location the rest of the script uses (a login PATH does
+# not necessarily include ~/.local/bin). It must also answer: a uv
+# left empty by a power cut runs as an empty script and exits 0.
+if [[ "$(sudo -u "$INSTALL_USER" "$USER_HOME/.local/bin/uv" --version 2>/dev/null)" != "uv "* ]]; then
     echo "Installing uv package manager..."
-    sudo -u "$INSTALL_USER" bash -c 'curl -LsSf https://astral.sh/uv/install.sh | sh'
+    sudo -u "$INSTALL_USER" -H bash -c 'curl -LsSf https://astral.sh/uv/install.sh | sh'
 fi
 
-# Create virtualenv (idempotent - skips if exists)
+# Create virtualenv (idempotent - skips if exists and usable). A .venv left
+# half-created by an interrupted run has no working Python and `uv sync`
+# refuses to use it: drop it and start over.
+if [[ -d "$INSTALL_DIR/.venv" ]] &&
+   ! sudo -u "$INSTALL_USER" "$INSTALL_DIR/.venv/bin/python" -c '' &>/dev/null; then
+    echo "Existing .venv has no working Python — recreating it..."
+    # Direct rm -rf (we are root): a half-created .venv may hold root-owned
+    # files the install user could not delete.
+    rm -rf "$INSTALL_DIR/.venv"
+fi
 echo "Creating virtual environment..."
 if [[ ! -d "$INSTALL_DIR/.venv" ]]; then
     sudo -u "$INSTALL_USER" "$USER_HOME/.local/bin/uv" venv "$INSTALL_DIR/.venv"
@@ -512,7 +586,7 @@ echo -e "${GREEN}Python dependencies installed${NC}"
 if [[ "$(uname -m)" == "aarch64" ]]; then
     SYS_JETSON="/usr/lib/python3/dist-packages/Jetson"
     if [[ ! -d "$SYS_JETSON" && -f /etc/nv_tegra_release ]]; then
-        apt-get install -y python3-jetson-gpio || true
+        apt-get install -y --no-upgrade python3-jetson-gpio || true
     fi
     # Ask the venv for its site-packages: the Python minor version differs
     # between JetPack releases, so the path must not be hardcoded.
@@ -537,8 +611,14 @@ if [[ "$AI_MODE" == true ]]; then
     if [[ "$DEV_MODE" == false ]]; then
         echo ""
         echo "Step 3: Downloading TTS models..."
-        sudo -u "$INSTALL_USER" bash "$INSTALL_DIR/deploy/download-models.sh" "$USER_HOME/.local/share/piper"
-        echo -e "${GREEN}Models downloaded${NC}"
+        # Fail-soft like Steps 3b-3d: a failed voice download must not abort
+        # the whole installation.
+        if sudo -u "$INSTALL_USER" bash "$INSTALL_DIR/deploy/download-models.sh" "$USER_HOME/.local/share/piper"; then
+            echo -e "${GREEN}Models downloaded${NC}"
+        else
+            echo -e "${YELLOW}TTS model download failed — narration will be unavailable until retried.${NC}"
+            echo "  Retry later with: bash $INSTALL_DIR/deploy/download-models.sh $USER_HOME/.local/share/piper"
+        fi
     else
         echo ""
         echo "Step 3: Skipping model downloads (dev mode)..."
@@ -892,9 +972,19 @@ if [[ "$AI_MODE" == true ]]; then
     # ~/.storybot-kiosk-profile directory. Pin priority 1000 lets apt replace
     # the transitional package (epoch 1:) with Mozilla's lower version string.
     install -d -m 0755 /etc/apt/keyrings
-    if [[ ! -s /etc/apt/keyrings/packages.mozilla.org.asc ]]; then
-        curl -fsSL https://packages.mozilla.org/apt/repo-signing-key.gpg \
-            -o /etc/apt/keyrings/packages.mozilla.org.asc
+    if [[ ! -s "$MOZKEY" ]]; then
+        # Download to a fixed .part name and mv: a curl cut mid-transfer must
+        # never leave a partial key that the -s check above would accept as
+        # good. No mktemp: it would create the key 0600 and apt (user _apt)
+        # could not read it — chmod 0644 before moving it into place.
+        MOZKEY_TMP="$MOZKEY.part"
+        if ! curl -fsSL -o "$MOZKEY_TMP" https://packages.mozilla.org/apt/repo-signing-key.gpg; then
+            rm -f "$MOZKEY_TMP"
+            echo -e "${RED}ERROR: Mozilla APT signing key download failed${NC}"
+            exit 1
+        fi
+        chmod 0644 "$MOZKEY_TMP"
+        mv "$MOZKEY_TMP" "$MOZKEY"
     fi
     cat > /etc/apt/sources.list.d/mozilla.list << 'MOZLISTEOF'
 deb [signed-by=/etc/apt/keyrings/packages.mozilla.org.asc] https://packages.mozilla.org/apt mozilla main
