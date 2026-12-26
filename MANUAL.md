@@ -64,7 +64,7 @@ StoryBot puede reconocer tarjetas especiales que se acercan al robot.
 
 ### Tarjetas que el robot no conoce
 
-Si acercas una tarjeta que no está registrada, el robot borra los parámetros que se hubieran acumulado y vuelve a la pantalla principal. No pasa nada más: basta con registrar esa tarjeta desde el panel de administración si quieres usarla.
+Si acercas una tarjeta que no está registrada, no pasa nada con el cuento que esté sonando o creándose. Si no hay ninguno, desaparecen de la pantalla las ideas acumuladas y vuelve a la pantalla principal: basta con registrar esa tarjeta desde el panel de administración si quieres usarla.
 
 ---
 
@@ -76,7 +76,7 @@ El robot tiene **cuatro botones** en la carcasa. Funcionan siempre, aunque la pa
 |-------|----------|
 | **Apagado** | Apaga el robot de forma segura. |
 | **Parar** | Detiene el cuento al instante y vuelve a la pantalla principal. |
-| **Dibujo** | Crea un dibujo para colorear a partir del cuento que está sonando. |
+| **Dibujo** | Imprime la pegatina para colorear del último cuento escuchado. |
 | **Luces** | Lanza una animación arcoíris en la tira LED. |
 
 ### Botón de apagado
@@ -89,14 +89,11 @@ Corta el audio inmediatamente y devuelve la pantalla a la página principal, est
 
 ### Botón de dibujo
 
-Mientras suena un cuento de la biblioteca, este botón pide a la IA un **dibujo en blanco y negro, con líneas gruesas, pensado para colorear**. El dibujo se basa en las ideas con las que se creó el cuento (si es un cuento generado por la IA) o, si es un cuento subido por el profesor, en su título.
+Imprime en la impresora de pegatinas la imagen del **último cuento escuchado**, haya terminado o se haya parado a medias. Usa la portada del cuento o, si no tiene, la imagen creada con «Pegatina IA» en el panel. Si ese cuento no tiene ninguna imagen, se imprime la última que hubo.
 
-- El dibujo tarda alrededor de **un minuto o dos** en aparecer; mientras tanto el cuento sigue sonando con normalidad.
-- Cuando está listo, la tira LED hace un **arcoíris** y el dibujo aparece en la pantalla (salvo que el cuento ya tenga su propia portada: en ese caso la portada original se mantiene en pantalla y el dibujo se guarda igualmente para imprimirlo).
-- Si vuelves a pulsar el botón mientras se está creando un dibujo, la pulsación se ignora. Espera al arcoíris.
-- Si lo pulsas otra vez cuando ya ha terminado, se genera un **dibujo nuevo distinto** que sustituye al anterior de ese cuento.
-- Si **no hay ningún cuento sonando**, o el robot no tiene IA disponible, la tira LED parpadea en **ámbar** y no ocurre nada más.
-- Los dibujos generados se pueden imprimir después desde el panel de administración, en la sección "Historias generadas".
+- Cuando la impresión sale bien, la tira LED hace un **arcoíris**.
+- Si la tira LED se pone en **ámbar**, no se ha impreso: la impresora está apagada o sin configurar, o todavía no se ha escuchado ningún cuento con imagen. El trabajo no queda en espera: enciende la impresora y vuelve a pulsar.
+- Si vuelves a pulsar el botón mientras se está imprimiendo, la pulsación se ignora.
 
 ### Botón de luces
 
@@ -105,7 +102,7 @@ Lanza una animación arcoíris en la tira LED durante un segundo y medio. No afe
 ### Si un botón no responde
 
 - Vuelve a pulsarlo con un toque firme y corto: pulsaciones muy seguidas (menos de medio segundo) se ignoran a propósito para evitar repeticiones.
-- El botón de dibujo es el único que puede parecer "no hacer nada": comprueba si la tira LED ha parpadeado en ámbar (no hay cuento sonando o no hay IA).
+- El botón de dibujo es el único que puede parecer "no hacer nada": comprueba si la tira LED se ha puesto en ámbar (impresora apagada o ninguna imagen que imprimir).
 
 ---
 
@@ -124,8 +121,8 @@ La tira LED acompaña lo que está pasando. Estos son los estados:
 | Se enciende una luz más por cada toque | Se ha añadido una tarjeta de parámetro. |
 | Destello verde largo | Se ha leído la tarjeta Go: empieza a crear el cuento. |
 | Luz que recorre la tira | El robot está pensando o generando. |
-| Ámbar unos segundos y se apaga | Aviso o error (por ejemplo, botón de dibujo sin cuento sonando). |
-| Arcoíris | Dibujo listo, o botón de luces pulsado. |
+| Ámbar unos segundos y se apaga | Aviso o error (por ejemplo, botón de dibujo con la impresora apagada). |
+| Arcoíris | Pegatina impresa, o botón de luces pulsado. |
 
 ---
 
@@ -294,7 +291,7 @@ Para que una historia generada aparezca en el panel infantil como cuento normal:
 
 ### El lector NFC no funciona
 - Verifica que el icono de NFC en el panel de administración esté en verde.
-- Si está en rojo, reinicia el robot y vuelve a comprobar.
+- Si está en rojo, o la primera luz está en ámbar con el robot en reposo, desenchufa el lector y vuelve a enchufarlo: el robot lo reconoce solo en unos segundos. Si sigue igual, reinicia el robot.
 
 ### No se escucha el audio
 - Comprueba que el altavoz esté bien conectado o emparejado por Bluetooth.
@@ -310,14 +307,9 @@ Para que una historia generada aparezca en el panel infantil como cuento normal:
 
 ### Un botón físico no hace nada
 - **Botón de parar**: si el cuento sigue sonando, espera un segundo y vuelve a pulsar; si tampoco funciona, comprueba desde el panel que el robot responde (recarga `/admin`).
-- **Botón de dibujo**: si la tira LED parpadea en ámbar, es que no hay ningún cuento sonando o el robot está en "Modo: Básico (sin IA)".
+- **Botón de dibujo**: si la tira LED se pone en ámbar, comprueba que la impresora está encendida y que ya se ha escuchado algún cuento con imagen.
 - **Botón de luces**: si no se ve el arcoíris, revisa el icono de la tira LED en el panel de administración (debe estar verde).
 - **Botón de apagado**: si el robot no se apaga, es que el permiso de apagado no está configurado en el sistema; consulta con la persona que instaló el robot.
-
-### El dibujo tarda mucho o no aparece
-- Es normal que tarde entre uno y dos minutos; el cuento sigue sonando mientras tanto.
-- Cuando el dibujo está listo, la tira LED hace un arcoíris. Si en lugar de eso se pone ámbar, la generación ha fallado: vuelve a pulsar el botón.
-- Si el cuento tiene su propia portada subida, el dibujo **no** sustituye a la portada en pantalla, pero sí queda guardado para imprimirlo.
 
 ### Las luces no se encienden
 - Revisa el icono de la tira LED en el panel de administración.
@@ -328,11 +320,11 @@ Para que una historia generada aparezca en el panel infantil como cuento normal:
 ## Especificaciones técnicas
 
 - **Hardware**: NVIDIA Jetson Orin Nano Super 8GB
-- **Sistema operativo**: Ubuntu 22.04 LTS
+- **Sistema operativo**: Ubuntu 24.04 LTS (JetPack 7.2.1)
 - **Modelos de IA**:
-  - Texto: Qwen 2.5 3B Instruct (vía Ollama)
+  - Texto: Qwen3.5 4B Instruct (vía llama.cpp)
   - Voz: Piper TTS
-  - Imágenes: Stable Diffusion 1.5
+  - Imágenes: Stable Diffusion 1.5 con LCM LoRA
   - Transcripción de audio: whisper.cpp (en segundo plano, al subir un cuento)
 - **Conexión**: 100% offline, sin necesidad de internet
 - **Red propia**: punto de acceso WiFi "StoryBot" (`http://storybot.local`)
