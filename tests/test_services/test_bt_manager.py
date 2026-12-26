@@ -1149,7 +1149,9 @@ class TestPairDeviceAlreadyPaired:
         dev, props = AsyncMock(), AsyncMock()
         dev.call_pair.side_effect = exc
         obj = MagicMock()
-        obj.get_interface.side_effect = lambda n: dev if n.endswith("Device1") else props
+        obj.get_interface.side_effect = lambda n: (
+            dev if n.endswith("Device1") else props
+        )
         bus = MagicMock(introspect=AsyncMock(), get_proxy_object=lambda *a: obj)
         await _make_real(tmp_path)._pair_device(bus, "AA:BB:CC:00:11:22", connect=False)
         return dev, props

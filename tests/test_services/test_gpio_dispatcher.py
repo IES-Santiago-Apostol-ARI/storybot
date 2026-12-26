@@ -112,7 +112,6 @@ class TestInterruptHandler:
         assert holder.playback is None
         assert kiosk.get_nowait() == {"type": "interrupt"}
 
-
     @pytest.mark.asyncio
     async def test_interrupt_saves_playing_story_cover(self, tmp_path, monkeypatch):
         """The interrupted story's cover becomes the image button's last-cover."""

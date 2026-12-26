@@ -1,0 +1,47 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      # setup-uv does not publish a floating `v10` tag: pin the full version.
+      - uses: astral-sh/setup-uv@v10.4.2
+        with:
+          python-version: "3.10"
+
+      # System packages required by pyscard (smartcard support).
+      - name: Install system dependencies
+        run: sudo apt-get update && sudo apt-get install -y libpcsclite-dev swig
+
+      - name: Sync dependencies
+        run: uv sync --locked
+
+      - name: Ruff
+        run: uv run --no-sync ruff check .
+
+      # These checks run even if an earlier one fails, so a single push
+      # reports every failure at once.
+      - name: Black
+        if: ${{ !cancelled() }}
+        run: uv run --no-sync black --check .
+
+      - name: Mypy
+        if: ${{ !cancelled() }}
+        run: uv run --no-sync mypy
+
+      - name: Pytest
+        if: ${{ !cancelled() }}
+        run: uv run --no-sync pytest -q

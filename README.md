@@ -527,8 +527,16 @@ uv run black .
 
 ```bash
 uv run ruff check . --fix
-uv run ruff format .
 ```
+
+### Tipos
+
+```bash
+uv run mypy
+```
+
+GitHub ejecuta los tests, ruff, black y mypy en cada subida
+(`.github/workflows/ci.yml`).
 
 ## Endpoints API
 

@@ -258,10 +258,19 @@ class TestRescanRoute:
 
         The NFC factory is patched to MockNFCService: an absent reader now
         counts as down (not_connected), and this host may have no reader.
+        ``TTSEngine.load_model`` is faked so the test does not need the
+        Piper voice model downloaded on this machine (clean CI).
         """
         from unittest.mock import patch
 
         from app.services.nfc_handler import MockNFCService
+        from app.services.tts_engine import TTSEngine
+
+        async def _fake_load_model(self, model_name="es_ES-sharvard-medium"):
+            self._model_loaded = True
+            return True
+
+        monkeypatch.setattr(TTSEngine, "load_model", _fake_load_model)
 
         animator = app.state.led_animator
         health_calls: list[bool] = []

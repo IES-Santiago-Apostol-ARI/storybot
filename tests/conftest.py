@@ -144,6 +144,54 @@ def _block_real_pactl(request, monkeypatch):
     monkeypatch.setattr(bt_audio, "_run_pactl", _blocked_run_pactl)
 
 
+# --- T21b: hard block on the real system D-Bus ------------------------------
+# ``RealBtManager`` opens the REAL system bus (``MessageBus(...).connect()``)
+# before reaching its patched seams, so on a machine without a system bus
+# (clean CI) 15 tests fail with FileNotFoundError. This autouse fixture
+# replaces ``bt_manager.MessageBus`` with a harmless double for EVERY test.
+# Tests that need their own bus double patch it afterwards (their
+# monkeypatch runs later and wins).
+
+
+@pytest.fixture(autouse=True)
+def _block_real_dbus(monkeypatch):
+    """Never let a test reach the real system D-Bus."""
+    from app.services import bt_manager
+
+    class _FakeCall:
+        """Callable + awaitable no-op: absorbs any dbus call chain
+        (``export``/``introspect``/``get_proxy_object``/``call_*``) so a test
+        that forgets to patch one still never touches real Bluetooth."""
+
+        def __call__(self, *args, **kwargs):
+            return _FakeCall()
+
+        def __await__(self):
+            async def _none():
+                return None
+
+            return _none().__await__()
+
+        def __getattr__(self, name):
+            return _FakeCall()
+
+    class _FakeConnection:
+        def disconnect(self):
+            pass
+
+        def __getattr__(self, name):
+            return _FakeCall()
+
+    class _FakeMessageBus:
+        def __init__(self, bus_type=None):
+            pass
+
+        async def connect(self):
+            return _FakeConnection()
+
+    monkeypatch.setattr(bt_manager, "MessageBus", _FakeMessageBus)
+
+
 # --- IMPROVEMENTS.md §6: filesystem + hardware isolation for every test ---
 # Root cause found on-device 2026-07-12: lifespan tests run with the device's
 # .env (STORYBOT_AI=1), which installs a REAL SwapOrchestrator on the

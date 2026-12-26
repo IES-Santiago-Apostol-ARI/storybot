@@ -171,9 +171,11 @@ class StoryGenerator:
         n_chars = sum(p["category"].lower() == "personaje" for p in parameters)
         names = iter(random.sample(CHARACTER_NAMES, n_chars))
         parts = [
-            f"{p['category']}={p['value']} (nombre: {next(names)})"
-            if p["category"].lower() == "personaje"
-            else f"{p['category']}={p['value']}"
+            (
+                f"{p['category']}={p['value']} (nombre: {next(names)})"
+                if p["category"].lower() == "personaje"
+                else f"{p['category']}={p['value']}"
+            )
             for p in parameters
         ]
         return f"Cuenta una historia con estos elementos: {', '.join(parts)}."

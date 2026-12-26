@@ -160,6 +160,16 @@ async def _wait_until(predicate, timeout: float = 2.0) -> None:
         await asyncio.sleep(0.01)
 
 
+async def _wait_until_pidfile(pidfile) -> int:
+    """Wait until the pidfile exists AND has content, then return the pid.
+
+    The shell creates the file before writing the pid, so waiting only for
+    ``exists`` can race an empty read (``int("")`` raises ValueError).
+    """
+    await _wait_until(lambda: pidfile.exists() and pidfile.read_text().strip())
+    return int(pidfile.read_text().strip())
+
+
 async def _wait_event(event: asyncio.Event, timeout: float = 2.0) -> None:
     """Wait for ``event`` with a deadline, so a broken implementation fails
     fast instead of hanging the suite."""
@@ -505,8 +515,7 @@ async def test_communicate_timeout_kills_process_and_child(tmp_path):
         stderr=asyncio.subprocess.PIPE,
         start_new_session=True,
     )
-    await _wait_until(pidfile.exists)
-    child_pid = int(pidfile.read_text().strip())
+    child_pid = await _wait_until_pidfile(pidfile)
 
     started = time.monotonic()
     with pytest.raises((asyncio.TimeoutError, TimeoutError)):
@@ -535,8 +544,7 @@ async def test_communicate_cancel_kills_process_and_child(tmp_path):
     # has not started yet would skip the coroutine entirely (and leak the
     # process). The pidfile then confirms the child is really running.
     await asyncio.sleep(0)
-    await _wait_until(pidfile.exists)
-    child_pid = int(pidfile.read_text().strip())
+    child_pid = await _wait_until_pidfile(pidfile)
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
@@ -867,8 +875,7 @@ async def test_sigkill_kills_child_ignoring_sigterm(tmp_path, monkeypatch):
         stderr=asyncio.subprocess.PIPE,
         start_new_session=True,
     )
-    await _wait_until(pidfile.exists)
-    child_pid = int(pidfile.read_text().strip())
+    child_pid = await _wait_until_pidfile(pidfile)
     with pytest.raises((asyncio.TimeoutError, TimeoutError)):
         await um._communicate(proc, 0.1)
     # The main sh died from SIGTERM; the child ignored it and must have been

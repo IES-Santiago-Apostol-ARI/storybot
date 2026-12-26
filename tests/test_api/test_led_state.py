@@ -228,14 +228,16 @@ class TestLastCoverOnInterrupted:
 
     def test_idle_after_playback_copies_cover(self, client):
         c, tmp = client
-        c.post(
-            "/api/system/led/state", json={"state": "playback", "story_id": "rec-1"}
+        c.post("/api/system/led/state", json={"state": "playback", "story_id": "rec-1"})
+        assert (
+            c.post("/api/system/led/state", json={"state": "idle"}).status_code == 200
         )
-        assert c.post("/api/system/led/state", json={"state": "idle"}).status_code == 200
         assert (tmp / "last-cover").read_bytes() == b"OWN"
 
     def test_idle_without_playback_copies_nothing(self, client):
         c, tmp = client
         app.state.playback = None
-        assert c.post("/api/system/led/state", json={"state": "idle"}).status_code == 200
+        assert (
+            c.post("/api/system/led/state", json={"state": "idle"}).status_code == 200
+        )
         assert not (tmp / "last-cover").exists()
