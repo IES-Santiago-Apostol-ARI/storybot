@@ -125,6 +125,10 @@ select = ["E", "F", "I", "N", "W", "UP"]
 # ruff reads as undefined names (F821). Both are protocol-mandated, not style.
 [tool.ruff.lint.per-file-ignores]
 "app/services/bt_agent.py" = ["N802", "F821"]
+# Long lines outside app/ are mostly user-facing texts black won't split.
+"tests/**" = ["E501"]
+"scripts/**" = ["E501"]
+"deploy/**" = ["E501"]
 
 [tool.black]
 line-length = 88
@@ -133,3 +137,28 @@ target-version = ["py310"]
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 testpaths = ["tests"]
+
+[tool.mypy]
+files = ["app"]
+python_version = "3.10"
+plugins = ["pydantic.mypy"]
+
+# Libraries without type stubs, or that only exist on the Jetson device.
+[[tool.mypy.overrides]]
+module = [
+    "smartcard.*",
+    "pydub.*",
+    "psutil.*",
+    "spidev.*",
+    "Jetson.*",
+    "torch.*",
+    "transformers.*",
+]
+ignore_missing_imports = true
+
+# dbus-fast creates ProxyInterface methods at runtime from D-Bus
+# introspection, and the Agent1 signatures use "o"/"s"/"u"/"q" strings that
+# are not types — both are protocol-mandated, not fixable in code.
+[[tool.mypy.overrides]]
+module = ["app.services.bt_agent"]
+disable_error_code = ["name-defined"]

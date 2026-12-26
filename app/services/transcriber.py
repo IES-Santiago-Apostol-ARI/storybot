@@ -44,7 +44,7 @@ def _log(event: str, **fields: object) -> None:
     print(json.dumps({"event": event, **fields}), file=sys.stderr)
 
 
-async def _run(cmd: list[str]) -> int:
+async def _run(cmd: list[str]) -> int | None:
     """Run a command, discarding output. Returns the exit code."""
     proc = await asyncio.create_subprocess_exec(
         *cmd,

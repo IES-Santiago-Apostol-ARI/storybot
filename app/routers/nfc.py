@@ -26,6 +26,7 @@ import asyncio
 import json
 import sys
 from collections.abc import AsyncIterator
+from typing import cast
 
 from fastapi import APIRouter, Depends, Request
 from sse_starlette import EventSourceResponse
@@ -33,6 +34,7 @@ from sse_starlette import EventSourceResponse
 from app.dependencies import get_hardware, get_story_manager
 from app.services.hardware_manager import HardwareManager
 from app.services.led_animator import Mode
+from app.services.nfc_handler import NFCService
 from app.services.session_manager import SessionManager
 from app.services.story_manager import StoryManager
 
@@ -113,6 +115,10 @@ class _CardTapHub:
     async def _process(self, uid: str) -> dict:
         """Process one tap — the logic that used to live inline in the SSE
         generator, unchanged (events, lights, session)."""
+        # attach() always runs before the drain task is created.
+        assert self._app is not None
+        assert self._story_manager is not None
+
         # Phase 33-05 D-01: reach the engine via the SAFE getattr pattern.
         # tests/test_api/test_nfc.py builds TestClient(app) WITHOUT a context
         # manager, so the lifespan never runs and app.state.led_animator is
@@ -229,7 +235,7 @@ async def read_nfc_cards(
             # Connect step 2: register on EVERY connection, not just the
             # first — start_polling ignores a repeated callback, and this
             # way the reader recovers if a rescan lost the registration.
-            await nfc_service.start_polling(hub._on_tap)
+            await cast(NFCService, nfc_service).start_polling(hub._on_tap)
             while True:
                 yield await queue.get()
         finally:
@@ -246,7 +252,7 @@ async def read_nfc_cards(
                 # is gone).
                 current = hardware.get_service("nfc")
                 if current is not None:
-                    await current.stop_polling(hub._on_tap)
+                    await cast(NFCService, current).stop_polling(hub._on_tap)
 
     return EventSourceResponse(event_stream(), media_type="text/event-stream")
 

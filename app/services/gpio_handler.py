@@ -7,17 +7,28 @@ following the HardwareService Mock/Real pattern.
 import asyncio
 import os
 import platform
+from typing import Protocol
 
 from app.config import get_settings
 from app.services.base import HardwareService
 
 
-class GPIOButtonService(HardwareService):
+class GPIOButtonService(HardwareService, Protocol):
     """Protocol for GPIO button service."""
 
     @property
     def is_mock(self) -> bool:
         """Return True if this is a mock service."""
+        ...
+
+    # initialize() takes the shared button-event queue on purpose: the
+    # lifespan calls it with the queue, unlike HardwareService.initialize().
+    async def initialize(self, queue: asyncio.Queue) -> None:  # type: ignore[override]
+        """Initialize the service with the shared button-event queue."""
+        ...
+
+    async def run(self, queue: asyncio.Queue) -> None:
+        """Background idle task; cancels cleanly."""
         ...
 
     def trigger(self, name: str) -> None:
@@ -83,7 +94,8 @@ class RealGPIOButtonService(GPIOButtonService):
         """Return False - this is real GPIO service."""
         return False
 
-    async def initialize(self, queue: asyncio.Queue) -> None:
+    # Same deliberate queue argument as GPIOButtonService.initialize.
+    async def initialize(self, queue: asyncio.Queue) -> None:  # type: ignore[override]
         """Configure pins and arm edge detection.
 
         Args:
@@ -172,7 +184,8 @@ class MockGPIOButtonService(GPIOButtonService):
         """Return True - this is mock GPIO service."""
         return True
 
-    async def initialize(self, queue: asyncio.Queue) -> None:
+    # Same deliberate queue argument as GPIOButtonService.initialize.
+    async def initialize(self, queue: asyncio.Queue) -> None:  # type: ignore[override]
         """Initialize mock GPIO service — store queue reference."""
         self._queue = queue
 

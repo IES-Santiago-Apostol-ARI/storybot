@@ -12,6 +12,7 @@ import asyncio
 import threading
 import time
 from collections.abc import Callable
+from typing import Any, Protocol
 
 from app.services.base import HardwareService
 
@@ -19,7 +20,7 @@ DEBOUNCE_SECONDS = 0.4
 RETRY_INTERVAL_SECONDS = 5.0
 
 
-class NFCService(HardwareService):
+class NFCService(HardwareService, Protocol):
     """Protocol for NFC service."""
 
     @property
@@ -66,8 +67,9 @@ class RealNFCService(NFCService):
         self._polling = False
         self._callbacks: list[Callable[[str], None]] = []
         self._lock = threading.Lock()
-        self._monitor = None
-        self._observer = None
+        # smartcard is untyped: CardMonitor/CardObserver are Any.
+        self._monitor: Any = None
+        self._observer: Any = None
         self._last_uid_time: dict[str, float] = {}
         self._available = self._check_availability()
         # Last check_presence() result: None = never checked (or cleared by a

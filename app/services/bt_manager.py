@@ -13,6 +13,7 @@ import json
 import os
 import sys
 from datetime import datetime, timezone
+from typing import Any
 
 from app.services import bt_audio
 from app.services.bt_agent import register_agent
@@ -254,9 +255,13 @@ class RealBtManager(BtManager):
         try:
             intro = await bus.introspect(_BLUEZ_SERVICE, _ADAPTER_PATH)
             adapter_obj = bus.get_proxy_object(_BLUEZ_SERVICE, _ADAPTER_PATH, intro)
-            adapter = adapter_obj.get_interface("org.bluez.Adapter1")
+            # dbus-fast creates the proxy methods at runtime from the
+            # introspection data, so the interfaces are Any.
+            adapter: Any = adapter_obj.get_interface("org.bluez.Adapter1")
             # Pitfall 5: ensure the radio is Powered before discovery.
-            props_iface = adapter_obj.get_interface("org.freedesktop.DBus.Properties")
+            props_iface: Any = adapter_obj.get_interface(
+                "org.freedesktop.DBus.Properties"
+            )
             try:
                 powered = await props_iface.call_get("org.bluez.Adapter1", "Powered")
                 if not powered.value:
@@ -275,7 +280,7 @@ class RealBtManager(BtManager):
 
             root_intro = await bus.introspect(_BLUEZ_SERVICE, "/")
             root = bus.get_proxy_object(_BLUEZ_SERVICE, "/", root_intro)
-            om = root.get_interface("org.freedesktop.DBus.ObjectManager")
+            om: Any = root.get_interface("org.freedesktop.DBus.ObjectManager")
             return await om.call_get_managed_objects()
         finally:
             bus.disconnect()

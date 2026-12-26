@@ -3,8 +3,12 @@
 import json
 import random
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from app.services.base import HardwareService
+
+if TYPE_CHECKING:
+    from piper import PiperVoice
 
 
 class TTSEngine(HardwareService):
@@ -21,7 +25,7 @@ class TTSEngine(HardwareService):
             model_path: Path to Piper model directory. If None, uses default.
         """
         self._model_path = model_path
-        self._voice = None
+        self._voice: PiperVoice | None = None
         self._config = None
         self._model_loaded = False
         self._model_name = ""

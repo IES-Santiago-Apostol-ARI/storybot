@@ -236,7 +236,8 @@ def create_story(
         # Save cover image if provided
         cover_filename = None
         if cover:
-            cover_ext = _EXT_BY_TYPE[cover.content_type]
+            # content_type was validated against VALID_COVER_TYPES above.
+            cover_ext = _EXT_BY_TYPE[cover.content_type or ""]
             cover_path = story_dir / f"cover{cover_ext}"
             _save_upload(cover, cover_path, settings.max_cover_upload_mb * 1024 * 1024)
             cover_filename = f"cover{cover_ext}"
@@ -344,7 +345,8 @@ def update_story(
         staged: list[tuple[Path, Path]] = []
         try:
             if audio:
-                audio_ext = _EXT_BY_TYPE[audio.content_type]
+                # content_type was validated against VALID_AUDIO_TYPES above.
+                audio_ext = _EXT_BY_TYPE[audio.content_type or ""]
                 tmp_path = story_dir / f".tmp-{uuid.uuid4().hex}{audio_ext}"
                 # Register the temp BEFORE writing so a mid-write failure
                 # (e.g. disk full) still gets cleaned up.
@@ -355,13 +357,17 @@ def update_story(
                 audio_file = f"audio{audio_ext}"
 
             if cover:
-                cover_ext = _EXT_BY_TYPE[cover.content_type]
+                # content_type was validated against VALID_COVER_TYPES above.
+                cover_ext = _EXT_BY_TYPE[cover.content_type or ""]
                 tmp_path = story_dir / f".tmp-{uuid.uuid4().hex}{cover_ext}"
                 staged.append((tmp_path, story_dir / f"cover{cover_ext}"))
                 _save_upload(
                     cover, tmp_path, settings.max_cover_upload_mb * 1024 * 1024
                 )
-                cover_image = f"cover{cover_ext}"
+                # Keep the computed name in a str variable so the path
+                # below never sees cover_image's None.
+                cover_filename = f"cover{cover_ext}"
+                cover_image = cover_filename
 
             # All uploads are valid — publish them atomically. Inside the same
             # try so a failed replace also cleans up the staged temp files.
@@ -384,7 +390,7 @@ def update_story(
         if audio:
             new_audio_path = story_dir / audio_file
         if cover:
-            new_cover_path = story_dir / cover_image
+            new_cover_path = story_dir / cover_filename
 
     # A supplied cover wins over remove_cover: tell the manager not to clear
     # the freshly-set cover_image.

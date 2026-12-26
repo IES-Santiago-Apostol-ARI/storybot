@@ -29,7 +29,7 @@ def create_card(
             ),
         )
 
-    card_data = {"uid": request.uid, "type": request.type.value}
+    card_data: dict[str, str | None] = {"uid": request.uid, "type": request.type.value}
 
     if request.type.value == "parameter":
         if not all([request.category, request.value, request.emoji, request.label]):

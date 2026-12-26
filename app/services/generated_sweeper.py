@@ -104,7 +104,7 @@ def sweep_generated(
         if story_json.exists():
             kind = "generated"
             try:
-                mtime: float | None = story_json.stat().st_mtime
+                mtime = story_json.stat().st_mtime
             except OSError:
                 continue
         else:
@@ -113,9 +113,10 @@ def sweep_generated(
             # audio/ under content/generated/, so no index lookup is needed.
             if _is_interrupted_generation(entry):
                 kind = "interrupted"
-                mtime = _newest_mtime(entry)
-                if mtime is None:
+                newest = _newest_mtime(entry)
+                if newest is None:
                     continue
+                mtime = newest
             elif _is_cover_only(entry):
                 # Cover-only dirs: the GPIO image button writes cover PNGs into
                 # content/generated/<story_id>/ for curated stories too, so those
@@ -131,9 +132,10 @@ def sweep_generated(
                 if not indexed or entry.name in indexed:
                     continue
                 kind = "cover_only"
-                mtime = _newest_mtime(entry)
-                if mtime is None:
+                newest = _newest_mtime(entry)
+                if newest is None:
                     continue
+                mtime = newest
             else:
                 # Unknown dirs (e.g. .trash) are still respected.
                 continue

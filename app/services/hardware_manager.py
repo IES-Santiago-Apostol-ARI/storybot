@@ -4,6 +4,7 @@ import json
 import sys
 import time
 from collections.abc import Awaitable, Callable
+from typing import Any, cast
 
 from app.models.system import HardwareState, SystemStatus
 from app.services.base import HardwareService
@@ -122,7 +123,9 @@ class HardwareManager:
             if initialize:
                 await service.initialize()
             for cb in subscribers:
-                await service.start_polling(cb)
+                # Only NFC services carry subscribers; the manager is
+                # service-agnostic, so Any is the honest type here.
+                await cast(Any, service).start_polling(cb)
             self.register_service(name, service)
         except Exception as e:
             print(

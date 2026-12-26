@@ -2,11 +2,12 @@
 
 import asyncio
 from pathlib import Path
+from typing import Protocol
 
 from app.services.base import HardwareService
 
 
-class AudioPlayer(HardwareService):
+class AudioPlayer(HardwareService, Protocol):
     """Base audio player protocol."""
 
     @property
@@ -41,7 +42,7 @@ class RealAudioPlayer(AudioPlayer):
 
     def __init__(self) -> None:
         """Initialize real audio player."""
-        self._playback_obj: object | None = None
+        self._playback_obj: asyncio.subprocess.Process | None = None
         self._wait_task: asyncio.Task | None = None
         self._playing = False
         self._available = self._check_availability()

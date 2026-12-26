@@ -9,6 +9,7 @@ import uuid
 import wave
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 
 from pydantic import ValidationError
 
@@ -402,7 +403,7 @@ class StoryManager:
         with self._lock:
             index = self._load_index()
 
-            story_data = {
+            story_data: dict[str, Any] = {
                 "id": id,
                 "title": title,
                 "emoji": emoji,

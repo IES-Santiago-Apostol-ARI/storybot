@@ -4,13 +4,14 @@ import json
 import os
 import platform
 import sys
+from typing import Protocol
 
 from app.config import get_settings
 from app.services.base import HardwareService
 from app.services.led_spi import SpiWriter, encode_ws2812
 
 
-class LEDService(HardwareService):
+class LEDService(HardwareService, Protocol):
     """Protocol for LED service."""
 
     @property
