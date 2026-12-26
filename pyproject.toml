@@ -125,6 +125,10 @@ select = ["E", "F", "I", "N", "W", "UP"]
 # ruff reads as undefined names (F821). Both are protocol-mandated, not style.
 [tool.ruff.lint.per-file-ignores]
 "app/services/bt_agent.py" = ["N802", "F821"]
+# T16: main.py must run update recovery before importing FastAPI/app (they
+# read config.json at import time), so the recovery import precedes the rest
+# and E402 (module import not at top of file) is expected there.
+"app/main.py" = ["E402"]
 # Long lines outside app/ are mostly user-facing texts black won't split.
 "tests/**" = ["E501"]
 "scripts/**" = ["E501"]

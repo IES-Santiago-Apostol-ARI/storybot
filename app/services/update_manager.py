@@ -1,6 +1,7 @@
 """Update manager service — wraps git/uv/ruff subprocess calls for OTA updates."""
 
 import asyncio
+import base64
 import json
 import os
 import platform
@@ -384,36 +385,56 @@ class RealUpdateManager(UpdateManager):
         """Do the update, pushing SSE events onto ``events``.
 
         Always puts a terminal event (``done: true`` or ``stage: error``) on
-        the queue. From the flag write until the restart is triggered, any
+        the queue. From the journal write until the restart is triggered, any
         failure, exception or cancellation rolls back; ``CancelledError`` is
-        re-raised after the rollback. Before the flag write nothing was
+        re-raised after the rollback. Before the journal write nothing was
         touched, so failures there only produce an error event — a rollback
         would destroy local changes that were not saved yet. Once
         ``_trigger_restart`` returns the update is committed: a later
         cancellation does not roll back.
+
+        Order (T16): 1) journal, 2) mark ``attempted``, 3) reset + config +
+        sync + ruff, 4) mark ``pending`` right before the restart. The mark
+        holds ``attempted`` during the update so a power cut makes the OLD
+        boot script roll back immediately; ``pending`` (which the old script
+        flips to ``attempted`` and boots) is only written once the update is
+        complete. The journal is what lets the program finish a half-done
+        rollback when the old script's 30 s window killed its ``uv sync``.
         """
         prev_hash = ""
         saved_config: bytes | None = None
         committed = False
-        # Set right before the flag write (step 4): only from there on does a
-        # failure or cancellation roll back.
+        # Set right before the journal write (step 1): only from there on does
+        # a failure or cancellation roll back.
         rollback_armed = False
         try:
             async with self._lock:
-                # Save current HEAD for rollback (D-01)
-                head, head_err, head_rc = await _run_git(
-                    "rev-parse", "HEAD", cwd=self._repo_dir
+                # A previous rollback left half-done (journal without mark)
+                # means HEAD may be the broken version: keep the journal's
+                # prev_hash instead of HEAD.
+                from app.services.update_recovery import (
+                    read_journal,
+                    write_journal,
                 )
-                if head_rc != 0 or not head:
-                    await events.put(
-                        {
-                            "stage": "error",
-                            "error": f"rev-parse HEAD failed: "
-                            f"{head_err or 'empty hash'}",
-                        }
+
+                journal = read_journal(self._repo_dir)
+                if journal is not None:
+                    prev_hash = str(journal["prev_hash"])
+                else:
+                    # Save current HEAD for rollback (D-01)
+                    head, head_err, head_rc = await _run_git(
+                        "rev-parse", "HEAD", cwd=self._repo_dir
                     )
-                    return
-                prev_hash = head
+                    if head_rc != 0 or not head:
+                        await events.put(
+                            {
+                                "stage": "error",
+                                "error": f"rev-parse HEAD failed: "
+                                f"{head_err or 'empty hash'}",
+                            }
+                        )
+                        return
+                    prev_hash = head
 
                 # Stage 1: Fetching
                 await events.put({"stage": "fetching", "done": False})
@@ -454,13 +475,20 @@ class RealUpdateManager(UpdateManager):
                 if diff_rc == 1 and config_path.exists():
                     saved_config = config_path.read_bytes()
 
-                # Stage 2: Updating (git reset). The flag (D-13) is written
-                # BEFORE the reset, atomically, so a power cut between the
-                # two leaves the boot script able to recover. From here on a
-                # failure rolls back: the reset may have touched the repo.
+                # Stage 2: Updating (git reset). The journal and the mark
+                # (D-13) are written BEFORE the reset, atomically, so a power
+                # cut between the two leaves the boot script (and this
+                # program) able to recover. From here on a failure rolls
+                # back: the reset may have touched the repo.
                 await events.put({"stage": "updating", "done": False})
                 rollback_armed = True
-                self._write_update_flag(prev_hash)
+                config_b64 = (
+                    base64.b64encode(saved_config).decode("ascii")
+                    if saved_config is not None
+                    else None
+                )
+                write_journal(self._repo_dir, prev_hash, config_b64)
+                self._write_update_flag(prev_hash, "attempted")
                 _, reset_stderr, reset_rc = await _run_git(
                     "reset", "--hard", "origin/main", cwd=self._repo_dir
                 )
@@ -484,7 +512,11 @@ class RealUpdateManager(UpdateManager):
                 if ruff_rc != 0:
                     _log_event("ruff_check_failed", rc=ruff_rc)
 
-                # Stage 5: Restarting
+                # Stage 5: Restarting. The mark flips to "pending" — the
+                # state the OLD boot script understands (flip to "attempted"
+                # and boot) — right before the restart, so a cut before this
+                # point leaves "attempted" and the script rolls back.
+                self._write_update_flag(prev_hash, "pending")
                 await events.put({"stage": "restarting", "done": True})
 
                 # Fire-and-forget restart (D-08, D-09). When this returns the
@@ -534,9 +566,11 @@ class RealUpdateManager(UpdateManager):
 
         Returns True only when both the reset and the sync succeed. If the
         reset fails, the remaining steps are still attempted. On success the
-        .update-state flag is deleted; on failure it stays so the boot script
-        can recover.
+        mark AND the journal are deleted (mark first); on failure both stay
+        so the boot script and the program can recover.
         """
+        from app.services.update_recovery import clear_update_marks
+
         reset_ok = False
         sync_ok = False
         try:
@@ -561,18 +595,22 @@ class RealUpdateManager(UpdateManager):
         _relink_jetson_gpio(self._repo_dir)
         ok = reset_ok and sync_ok
         if ok:
-            (self._repo_dir / ".update-state").unlink(missing_ok=True)
+            clear_update_marks(self._repo_dir)
         _log_event(
             "update_rolled_back" if ok else "rollback_incomplete",
             prev_hash=prev_hash,
         )
         return ok
 
-    def _write_update_flag(self, prev_hash: str) -> None:
-        """Write .update-state flag file atomically before the reset (D-13)."""
+    def _write_update_flag(self, prev_hash: str, state: str) -> None:
+        """Write .update-state atomically (D-13).
+
+        Only "pending" and "attempted" are valid: with any other state the
+        OLD boot script would delete the mark without rolling back.
+        """
         write_json_atomic(
             self._repo_dir / ".update-state",
-            {"state": "pending", "prev_hash": prev_hash},
+            {"state": state, "prev_hash": prev_hash},
         )
 
     async def _trigger_restart(self) -> None:

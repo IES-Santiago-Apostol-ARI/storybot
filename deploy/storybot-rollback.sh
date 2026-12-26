@@ -94,6 +94,11 @@ except Exception:
     (
         set -e
         cd "$WORK_DIR"
+        # A power cut can leave a stale .git/index.lock that makes the reset
+        # fail. Remove it only when no git process is alive (pgrep -x git).
+        if ! pgrep -x git >/dev/null 2>&1; then
+            rm -f "$WORK_DIR/.git/index.lock"
+        fi
         git reset --hard "$PREV_HASH"
         if [[ -n "$UV_BIN" ]]; then
             "$UV_BIN" sync

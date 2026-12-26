@@ -263,12 +263,17 @@ async def test_close_generator_sync_fails_rolls_back(repo, monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# 3: the flag exists BEFORE git reset, with the right prev_hash
+# 3: the journal and the flag exist BEFORE git reset, with the right prev_hash
 # ---------------------------------------------------------------------------
 
 
 async def test_flag_written_before_reset(repo, monkeypatch):
-    """3. At the moment of git reset the flag already holds prev_hash."""
+    """3. At the moment of git reset the journal and the mark already exist.
+
+    T16 design: during the update the mark holds "attempted" (a power cut
+    makes the old boot script roll back immediately); "pending" is only
+    written right before the restart.
+    """
     _origin, seed, work = repo
     _push_update(seed)
     prev_hash = _git(work, "rev-parse", "HEAD")
@@ -281,13 +286,15 @@ async def test_flag_written_before_reset(repo, monkeypatch):
             observed["flag"] = (
                 json.loads(flag_path.read_text()) if flag_path.exists() else None
             )
+            observed["journal"] = (work / ".update-journal").exists()
         return await real_run_git(*args, cwd=cwd, **kwargs)
 
     monkeypatch.setattr(um, "_run_git", spy_run_git)
     mgr = _make_mgr(work, monkeypatch)
     events = [event async for event in mgr.apply_update()]
     assert events[-1]["stage"] == "restarting"
-    assert observed["flag"] == {"state": "pending", "prev_hash": prev_hash}
+    assert observed["flag"] == {"state": "attempted", "prev_hash": prev_hash}
+    assert observed["journal"] is True
 
 
 # ---------------------------------------------------------------------------

@@ -26,7 +26,8 @@ ExecStartPre=/usr/local/bin/storybot-rollback.sh
 ExecStart=__INSTALL_DIR__/.venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8000
 Restart=always
 RestartSec=5
-TimeoutStartSec=30
+# T16: the rollback script's `uv sync` can take minutes; 30 s killed it mid-sync.
+TimeoutStartSec=600
 
 [Install]
 WantedBy=multi-user.target

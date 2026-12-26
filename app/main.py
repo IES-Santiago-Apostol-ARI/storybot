@@ -1,5 +1,16 @@
 """StoryBot FastAPI application."""
 
+# T16: finish an interrupted OTA rollback BEFORE importing FastAPI or the rest
+# of app (modules read content/config.json at import time and may fail with
+# half-installed dependencies). Skipped under TESTING; the recovery tests call
+# the function directly. Must stay above the app imports — hence E402.
+import os
+
+if not os.environ.get("TESTING"):
+    from app.services.update_recovery import recover_interrupted_update
+
+    recover_interrupted_update()
+
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -284,13 +295,16 @@ async def lifespan(app: FastAPI):
                 )
             )
 
-    # Phase 23 D-13: clear .update-state flag on successful boot.
+    # Phase 23 D-13: clear .update-state flag on successful boot. T16: also
+    # clear the .update-journal (mark first, then journal) — a surviving
+    # journal would make the next boot think a rollback was interrupted.
     import json
     import sys
 
-    flag_path = Path(".update-state")
-    if flag_path.exists():
-        flag_path.unlink(missing_ok=True)
+    from app.services.update_recovery import clear_update_marks
+
+    # Relative path, as before: the service's WorkingDirectory is the repo.
+    if clear_update_marks(Path(".update-state").parent):
         print(
             json.dumps({"event": "update_state_flag_cleared"}),
             file=sys.stderr,
