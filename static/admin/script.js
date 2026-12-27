@@ -410,9 +410,10 @@ function toggleEmojiPicker() {
 /**
  * Render emoji grid with emojis from a category
  * @param {string} category - Category name
+ * @param {HTMLElement} grid - Grid element to render into (defaults to the first one on the page)
+ * @param {Function} onSelect - Called with the emoji when an item is clicked
  */
-function renderEmojiGrid(category) {
-    const grid = document.querySelector('.emoji-grid');
+function renderEmojiGrid(category, grid = document.querySelector('.emoji-grid'), onSelect = selectEmoji) {
     if (!grid) return;
 
     const emojis = emojiCategories[category] || [];
@@ -423,7 +424,7 @@ function renderEmojiGrid(category) {
         button.type = 'button';
         button.className = 'emoji-item';
         button.textContent = emoji;
-        button.onclick = () => selectEmoji(emoji);
+        button.onclick = () => onSelect(emoji);
         grid.appendChild(button);
     });
 }
@@ -431,15 +432,17 @@ function renderEmojiGrid(category) {
 /**
  * Filter emojis by search term
  * @param {string} searchTerm - Search term
+ * @param {HTMLElement} grid - Grid element to render into (defaults to the first one on the page)
+ * @param {string} category - Category shown when the search term is empty
+ * @param {Function} onSelect - Called with the emoji when an item is clicked
  */
-function filterEmojis(searchTerm) {
-    const grid = document.querySelector('.emoji-grid');
+function filterEmojis(searchTerm, grid = document.querySelector('.emoji-grid'), category = activeCategory, onSelect = selectEmoji) {
     if (!grid) return;
 
     const term = searchTerm.toLowerCase().trim();
 
     if (!term) {
-        renderEmojiGrid(activeCategory);
+        renderEmojiGrid(category, grid, onSelect);
         return;
     }
 
@@ -476,7 +479,7 @@ function filterEmojis(searchTerm) {
         button.type = 'button';
         button.className = 'emoji-item';
         button.textContent = emoji;
-        button.onclick = () => selectEmoji(emoji);
+        button.onclick = () => onSelect(emoji);
         grid.appendChild(button);
     });
 }
@@ -521,8 +524,11 @@ function insertAtCursor(field, value) {
 function switchCategory(category) {
     activeCategory = category;
 
+    const picker = document.getElementById('emoji-picker');
+    if (!picker) return;
+
     // Update tab states
-    const tabs = document.querySelectorAll('.emoji-category-tab');
+    const tabs = picker.querySelectorAll('.emoji-category-tab');
     tabs.forEach(tab => {
         if (tab.dataset.category === category) {
             tab.classList.add('active');
@@ -532,7 +538,7 @@ function switchCategory(category) {
     });
 
     // Clear search and render grid
-    const searchInput = document.querySelector('.emoji-search');
+    const searchInput = picker.querySelector('.emoji-search');
     if (searchInput) {
         searchInput.value = '';
     }
@@ -765,6 +771,8 @@ async function updateStory(event) {
  * Initialize emoji picker event handlers
  */
 function initEmojiPicker() {
+    const picker = document.getElementById('emoji-picker');
+
     // Trigger button click
     const triggerBtn = document.querySelector('.emoji-trigger-btn');
     if (triggerBtn) {
@@ -780,14 +788,16 @@ function initEmojiPicker() {
         }
     });
 
+    if (!picker) return;
+
     // Category tab clicks
-    const tabs = document.querySelectorAll('.emoji-category-tab');
+    const tabs = picker.querySelectorAll('.emoji-category-tab');
     tabs.forEach(tab => {
         tab.onclick = () => switchCategory(tab.dataset.category);
     });
 
     // Search input
-    const searchInput = document.querySelector('.emoji-search');
+    const searchInput = picker.querySelector('.emoji-search');
     if (searchInput) {
         searchInput.addEventListener('input', (event) => {
             filterEmojis(event.target.value);
@@ -1456,24 +1466,16 @@ function initCardEmojiPicker() {
     const picker = document.getElementById('card-emoji-picker');
     const input = document.getElementById('card-emoji-param');
     let cardPickerOpen = false;
+    let cardActiveCategory = 'Animales';
+
+    function selectCardEmoji(emoji) {
+        input.value = emoji;
+        picker.classList.add('hidden');
+        cardPickerOpen = false;
+    }
 
     function renderCardEmojiGrid(category) {
-        const grid = picker.querySelector('.emoji-grid');
-        if (!grid) return;
-        const emojis = emojiCategories[category] || [];
-        grid.innerHTML = '';
-        emojis.forEach(emoji => {
-            const button = document.createElement('button');
-            button.type = 'button';
-            button.className = 'emoji-item';
-            button.textContent = emoji;
-            button.onclick = () => {
-                input.value = emoji;
-                picker.classList.add('hidden');
-                cardPickerOpen = false;
-            };
-            grid.appendChild(button);
-        });
+        renderEmojiGrid(category, picker.querySelector('.emoji-grid'), selectCardEmoji);
     }
 
     triggerBtn.onclick = () => {
@@ -1483,7 +1485,11 @@ function initCardEmojiPicker() {
         } else {
             picker.classList.remove('hidden');
             cardPickerOpen = true;
-            renderCardEmojiGrid('Animales');
+            const searchInput = picker.querySelector('.emoji-search');
+            if (searchInput) {
+                searchInput.value = '';
+            }
+            renderCardEmojiGrid(cardActiveCategory);
         }
     };
 
@@ -1492,14 +1498,21 @@ function initCardEmojiPicker() {
         tab.onclick = () => {
             picker.querySelectorAll('.emoji-category-tab').forEach(t => t.classList.remove('active'));
             tab.classList.add('active');
-            renderCardEmojiGrid(tab.dataset.category);
+            cardActiveCategory = tab.dataset.category;
+            const searchInput = picker.querySelector('.emoji-search');
+            if (searchInput) {
+                searchInput.value = '';
+            }
+            renderCardEmojiGrid(cardActiveCategory);
         };
     });
 
     // Search
     const searchInput = picker.querySelector('.emoji-search');
     if (searchInput) {
-        searchInput.addEventListener('input', () => filterEmojis(searchInput.value));
+        searchInput.addEventListener('input', () => {
+            filterEmojis(searchInput.value, picker.querySelector('.emoji-grid'), cardActiveCategory, selectCardEmoji);
+        });
     }
 
     // Close on outside click
@@ -1518,24 +1531,16 @@ function initPromoteEmojiPicker() {
     const picker = document.getElementById('promote-emoji-picker');
     const input = document.getElementById('promote-emoji');
     let promotePickerOpen = false;
+    let promoteActiveCategory = 'Animales';
+
+    function selectPromoteEmoji(emoji) {
+        input.value = emoji;
+        picker.classList.add('hidden');
+        promotePickerOpen = false;
+    }
 
     function renderPromoteEmojiGrid(category) {
-        const grid = picker.querySelector('.emoji-grid');
-        if (!grid) return;
-        const emojis = emojiCategories[category] || [];
-        grid.innerHTML = '';
-        emojis.forEach(emoji => {
-            const button = document.createElement('button');
-            button.type = 'button';
-            button.className = 'emoji-item';
-            button.textContent = emoji;
-            button.onclick = () => {
-                input.value = emoji;
-                picker.classList.add('hidden');
-                promotePickerOpen = false;
-            };
-            grid.appendChild(button);
-        });
+        renderEmojiGrid(category, picker.querySelector('.emoji-grid'), selectPromoteEmoji);
     }
 
     triggerBtn.onclick = () => {
@@ -1545,7 +1550,11 @@ function initPromoteEmojiPicker() {
         } else {
             picker.classList.remove('hidden');
             promotePickerOpen = true;
-            renderPromoteEmojiGrid('Animales');
+            const searchInput = picker.querySelector('.emoji-search');
+            if (searchInput) {
+                searchInput.value = '';
+            }
+            renderPromoteEmojiGrid(promoteActiveCategory);
         }
     };
 
@@ -1553,13 +1562,20 @@ function initPromoteEmojiPicker() {
         tab.onclick = () => {
             picker.querySelectorAll('.emoji-category-tab').forEach(t => t.classList.remove('active'));
             tab.classList.add('active');
-            renderPromoteEmojiGrid(tab.dataset.category);
+            promoteActiveCategory = tab.dataset.category;
+            const searchInput = picker.querySelector('.emoji-search');
+            if (searchInput) {
+                searchInput.value = '';
+            }
+            renderPromoteEmojiGrid(promoteActiveCategory);
         };
     });
 
     const searchInput = picker.querySelector('.emoji-search');
     if (searchInput) {
-        searchInput.addEventListener('input', () => filterEmojis(searchInput.value));
+        searchInput.addEventListener('input', () => {
+            filterEmojis(searchInput.value, picker.querySelector('.emoji-grid'), promoteActiveCategory, selectPromoteEmoji);
+        });
     }
 
     document.addEventListener('click', (event) => {
