@@ -646,27 +646,25 @@ class TestBootstrapIndexVersion:
         """A freshly bootstrapped stories.json must have version==2 and 'cards' key,
         matching StoryManager._load_index default — no v1→v2 migration on next read."""
         import json
-        from pathlib import Path
-        from unittest.mock import patch
+
+        from app.services.story_manager import StoryManager
 
         content_dir = tmp_path / "content" / "stories"
-
-        def _fake_path(*args, **kwargs):
-            if len(args) >= 1 and args[0] == "content/stories":
-                return content_dir
-            return Path(*args, **kwargs)
+        # Redirect the dirs the lifespan bootstrap uses (StoryManager class
+        # attrs) — patching app.main.Path no longer intercepts them.
+        monkeypatch.setattr(StoryManager, "CONTENT_DIR", content_dir)
+        monkeypatch.setattr(StoryManager, "INDEX_FILE", content_dir / "stories.json")
 
         monkeypatch.delenv("TESTING", raising=False)
         monkeypatch.setenv("STORYBOT_LIFESPAN_TEST", "1")
         monkeypatch.setenv("STORYBOT_AI", "0")
 
-        with patch("app.main.Path", _fake_path):
-            from fastapi.testclient import TestClient
+        from fastapi.testclient import TestClient
 
-            from app.main import app
+        from app.main import app
 
-            with TestClient(app):
-                pass  # startup bootstraps index
+        with TestClient(app):
+            pass  # startup bootstraps index
 
         index_file = content_dir / "stories.json"
         assert index_file.exists(), "Lifespan must create stories.json on first run"

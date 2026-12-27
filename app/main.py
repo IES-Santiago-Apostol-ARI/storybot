@@ -165,34 +165,6 @@ async def lifespan(app: FastAPI):
             file=sys.stderr,
         )
 
-    # Phase 23 D-06: boot-time update check (skip during testing).
-    if not os.environ.get("TESTING"):
-        try:
-            from app.services.update_manager import create_update_manager
-
-            update_mgr = create_update_manager()
-            result = await asyncio.wait_for(update_mgr.check_update(), timeout=10)
-            app.state.update_available = result.get("update_available", False)
-            app.state.update_info = result
-        except Exception as e:
-            import json
-            import sys
-
-            print(
-                json.dumps(
-                    {
-                        "event": "boot_update_check_failed",
-                        "reason": type(e).__name__,
-                    }
-                ),
-                file=sys.stderr,
-            )
-            app.state.update_available = False
-            app.state.update_info = {}
-    else:
-        app.state.update_available = False
-        app.state.update_info = {}
-
     # Initialize config
     _ = config.load()
 
@@ -278,14 +250,14 @@ async def lifespan(app: FastAPI):
 
     # Ensure content directory exists (skip during testing)
     if not os.environ.get("TESTING"):
-        content_dir = Path("content/stories")
+        content_dir = StoryManager.CONTENT_DIR
         content_dir.mkdir(parents=True, exist_ok=True)
 
         # Ensure stories index exists. Only when there is no index AND no
         # backup: a damaged index with a valid .bak must be recovered by
         # StoryManager, not overwritten with an empty one at boot.
-        index_file = content_dir / "stories.json"
-        backup_file = content_dir / "stories.json.bak"
+        index_file = StoryManager.INDEX_FILE
+        backup_file = index_file.with_name(index_file.name + ".bak")
         if not index_file.exists() and not backup_file.exists():
             import json
 

@@ -399,3 +399,92 @@ class TestLifespanSweeperTestIsolation:
         assert (
             stale.exists()
         ), "lifespan tests must opt in to sweeping with STORYBOT_SWEEP_TEST=1"
+
+
+class TestBootWithoutUpdateCheck:
+    """Boot must not query GitHub for updates (nobody reads the result) and
+    must not write the story index outside the redirected content dir."""
+
+    def test_full_boot_spawns_no_git(self, lifespan_env, _block_git_on_this_repo):
+        """The full lifespan (TESTING unset) must not run git on this repo."""
+        from app.main import app
+
+        with TestClient(app):
+            pass
+
+        assert not _block_git_on_this_repo, (
+            "full boot must not spawn git against this repository; blocked "
+            f"attempts: {_block_git_on_this_repo}"
+        )
+
+    def test_no_update_state_after_boot(self, lifespan_env):
+        """app.state must not carry update_available / update_info after boot."""
+        from starlette.datastructures import State
+
+        from app.main import app
+
+        # app is module-level: wipe leftover state like the capability tests do.
+        app.state = State()
+        with TestClient(app) as client:
+            assert not hasattr(
+                client.app.state, "update_available"
+            ), "the boot-time update check is gone; app.state.update_available must not exist"
+            assert not hasattr(
+                client.app.state, "update_info"
+            ), "the boot-time update check is gone; app.state.update_info must not exist"
+
+    def test_boot_creates_index_in_redirected_dir(self, lifespan_env, tmp_path):
+        """With no index and no backup, full boot creates stories.json in the
+        redirected content dir — never in the real content/stories."""
+        index = tmp_path / "stories" / "stories.json"
+        assert not index.exists()
+
+        from app.main import app
+
+        with TestClient(app):
+            pass
+
+        assert index.exists(), (
+            "full boot must create stories.json at StoryManager.INDEX_FILE "
+            "(the redirected tmp dir), not in the real content/stories"
+        )
+
+    def test_boot_keeps_backup_only_index(self, lifespan_env, tmp_path):
+        """With only a valid backup, boot must not create an empty index over it."""
+        stories = tmp_path / "stories"
+        backup = stories / "stories.json.bak"
+        backup.write_text(
+            json.dumps(
+                {
+                    "version": 2,
+                    "stories": {
+                        "keep-me": {
+                            "id": "keep-me",
+                            "title": "T",
+                            "emoji": "x",
+                            "led_color": "#FFFFFF",
+                            "audio_file": "a.mp3",
+                            "created_at": "2026-01-01T00:00:00Z",
+                        }
+                    },
+                    "nfc_to_story": {},
+                    "cards": {},
+                }
+            )
+        )
+
+        from app.main import app
+
+        with TestClient(app):
+            pass
+
+        index = stories / "stories.json"
+        empty_template = {
+            "version": 2,
+            "stories": {},
+            "nfc_to_story": {},
+            "cards": {},
+        }
+        assert not (
+            index.exists() and json.loads(index.read_text()) == empty_template
+        ), "boot must not overwrite a backup-only library with an empty index"

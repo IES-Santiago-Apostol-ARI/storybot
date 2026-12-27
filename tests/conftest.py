@@ -192,6 +192,50 @@ def _block_real_dbus(monkeypatch):
     monkeypatch.setattr(bt_manager, "MessageBus", _FakeMessageBus)
 
 
+# --- no test may run git against THIS repository ----------------------------
+# The full-lifespan tests used to trigger a real ``git fetch origin`` against
+# GitHub through the boot-time update check. This autouse fixture wraps
+# ``asyncio.create_subprocess_exec`` and blocks any ``git`` invocation whose
+# working directory is this repository or a subfolder of it. Temporary git
+# repositories (test_update_resilience.py) keep using real git. Tests that
+# substitute the function themselves patch it afterwards and win. Note that
+# callers may swallow exceptions, so every blocked attempt is also recorded
+# and the test fails at the end if the list is not empty.
+
+
+@pytest.fixture(autouse=True)
+def _block_git_on_this_repo(monkeypatch):
+    """Block git subprocesses whose cwd is this repository; yield the attempts."""
+    import asyncio
+
+    repo_root = Path(__file__).resolve().parent.parent
+    attempts: list[str] = []
+    real_exec = asyncio.create_subprocess_exec
+
+    async def _guarded_exec(program, *args, **kwargs):
+        if Path(str(program)).name == "git":
+            cwd = Path(kwargs.get("cwd") or os.getcwd()).resolve()
+            try:
+                cwd.relative_to(repo_root)
+                inside_repo = True
+            except ValueError:
+                inside_repo = False
+            if inside_repo:
+                attempts.append(f"git {' '.join(str(a) for a in args)} (cwd={cwd})")
+                raise AssertionError(
+                    "tests must not run git against this repository: "
+                    f"git {' '.join(str(a) for a in args)} (cwd={cwd})"
+                )
+        return await real_exec(program, *args, **kwargs)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", _guarded_exec)
+    yield attempts
+    assert not attempts, (
+        "tests must not run git against this repository; blocked attempts: "
+        + "; ".join(attempts)
+    )
+
+
 # --- IMPROVEMENTS.md §6: filesystem + hardware isolation for every test ---
 # Root cause found on-device 2026-07-12: lifespan tests run with the device's
 # .env (STORYBOT_AI=1), which installs a REAL SwapOrchestrator on the
@@ -204,8 +248,10 @@ def _block_real_dbus(monkeypatch):
 
 @pytest.fixture(autouse=True)
 def _isolate_generated_dir_and_swap(request, monkeypatch, tmp_path):
-    """Point GENERATED_DIR / LAST_COVER at tmp and neuter the real swap cycle.
+    """Point StoryManager dirs / GENERATED_DIR / LAST_COVER at tmp and neuter
+    the real swap cycle.
 
+    The tmp folders are NOT created — tests that need them create them.
     test_swap_orchestrator.py is exempt from the method stubs — it tests the
     real methods (with subprocess/httpx mocked at a lower level).
     """
@@ -214,6 +260,15 @@ def _isolate_generated_dir_and_swap(request, monkeypatch, tmp_path):
     monkeypatch.setattr(
         "app.services.printer_handler.LAST_COVER", tmp_path / "last-cover"
     )
+
+    # StoryManager's dirs at tmp too: the full-lifespan tests bootstrap
+    # content/stories/stories.json there instead of the real tree.
+    from app.services.story_manager import StoryManager
+
+    stories = tmp_path / "stories"
+    monkeypatch.setattr(StoryManager, "CONTENT_DIR", stories)
+    monkeypatch.setattr(StoryManager, "INDEX_FILE", stories / "stories.json")
+    monkeypatch.setattr(StoryManager, "GENERATED_DIR", gen)
 
     if "test_swap_orchestrator" not in request.node.nodeid:
         from app.services.swap_orchestrator import SwapOrchestrator
