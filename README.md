@@ -476,12 +476,22 @@ Accede desde un dispositivo móvil conectado a la red WiFi "StoryBot": `http://s
 ## Pruebas
 
 ```bash
-# Ejecutar todas las pruebas
+# Ejecutar todas las pruebas en serie
 uv run pytest
+
+# Ejecutar todas las pruebas en paralelo (más rápido; requiere el grupo
+# `parallel` con pytest-xdist)
+uv sync --group parallel
+uv run --group parallel pytest -q -n auto --dist loadfile
 
 # Ejecutar con cobertura
 uv run pytest --cov=app --cov-report=html
 ```
+
+Usa la ejecución en serie para depurar un test concreto (los fallos son más
+fáciles de leer) y la en paralelo para pasar la suite completa rápido; `--dist
+loadfile` es obligatorio porque hay tests que comparten un fichero auxiliar
+dentro de su módulo.
 
 ### Prueba de la tira LED (`deploy/led_selftest.py`)
 

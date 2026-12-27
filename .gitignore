@@ -236,3 +236,4 @@ AGENTS.md
 
 # graphify build output (14 MB, regenerate with /graphify).
 graphify-out/
+.agents/
